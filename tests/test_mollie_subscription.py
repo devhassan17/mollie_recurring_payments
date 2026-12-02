@@ -786,3 +786,115 @@ class TestMollieSubscription(TransactionCase):
         )
         ICP.set_param('web.base.url', 'http://localhost:8069')
         self.assertFalse(self.sale_order._get_mollie_webhook_url())
+
+    # -------------------------------------------------------------------------
+    # Test 10: Daily customer mandate sync cron & detail parsing
+    # -------------------------------------------------------------------------
+    def test_daily_mandate_sync_cron_saves_customer_mandate_details(self):
+        """Daily cron fetches Mollie customer & mandate details (SEPA + card) and saves them on res.partner."""
+        if 'mollie_api_key' not in self.mollie_provider._fields:
+            return
+
+        # Create a second partner missing mollie_customer_id (with active subscription) to test discovery
+        new_partner = self.env['res.partner'].create({
+            'name': 'Missing Cust Partner',
+            'email': 'discover_me@example.com',
+            'company_id': self.company.id,
+            'property_product_pricelist': self.pricelist.id,
+        })
+        sub_order_vals = {
+            'partner_id': new_partner.id,
+            'pricelist_id': self.pricelist.id,
+            'company_id': self.company.id,
+            'order_line': [(0, 0, {
+                'product_id': self.product.id,
+                'product_uom_qty': 1.0,
+                'price_unit': 50.0,
+            })],
+        }
+        if self.plan and 'plan_id' in self.env['sale.order']._fields:
+            sub_order_vals['plan_id'] = self.plan.id
+        sub_order = self.env['sale.order'].create(sub_order_vals)
+        sub_order.action_confirm()
+
+        def _fake_get(partner_self, url, headers, timeout=15, max_retries=3):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.content = b'{}'
+            if url.startswith('https://api.mollie.com/v2/customers?'):
+                resp.json.return_value = {
+                    '_embedded': {
+                        'customers': [{
+                            'id': 'cst_discovered_999',
+                            'email': 'discover_me@example.com',
+                            'metadata': {'odoo_partner_id': new_partner.id},
+                        }]
+                    },
+                    '_links': {},
+                }
+            elif 'cst_test_001/mandates' in url:
+                resp.json.return_value = {
+                    '_embedded': {
+                        'mandates': [{
+                            'id': 'mdt_sepa_valid_01',
+                            'status': 'valid',
+                            'method': 'directdebit',
+                            'mandateReference': 'MOYEE-MD-001',
+                            'signatureDate': '2026-11-15',
+                            'createdAt': '2026-11-15T10:00:00+00:00',
+                            'details': {
+                                'consumerName': 'Jan Jansen',
+                                'consumerAccount': 'NL55INGB0000000000',
+                                'consumerBic': 'INGBNL2A',
+                            },
+                        }]
+                    }
+                }
+            elif 'cst_discovered_999/mandates' in url:
+                resp.json.return_value = {
+                    '_embedded': {
+                        'mandates': [{
+                            'id': 'mdt_card_valid_02',
+                            'status': 'valid',
+                            'method': 'creditcard',
+                            'createdAt': '2026-11-20T12:00:00+00:00',
+                            'details': {
+                                'cardHolder': 'Alice Coffee',
+                                'cardNumber': '6787',
+                                'cardLabel': 'Mastercard',
+                                'cardExpiryDate': '2029-05-31',
+                            },
+                        }]
+                    }
+                }
+            else:
+                resp.json.return_value = {'_embedded': {'mandates': []}}
+            return resp
+
+        with patch.object(type(self.partner), '_mollie_partner_api_get', _fake_get):
+            ok = self.env['res.partner'].cron_sync_mollie_customer_mandates()
+
+        self.assertTrue(ok)
+        self.partner.invalidate_recordset()
+        new_partner.invalidate_recordset()
+
+        # Verify SEPA mandate details saved on self.partner
+        self.assertEqual(self.partner.mollie_mandate_id, 'mdt_sepa_valid_01')
+        self.assertEqual(self.partner.mollie_mandate_status, 'valid')
+        self.assertEqual(self.partner.mollie_mandate_method, 'directdebit')
+        self.assertEqual(self.partner.mollie_mandate_holder, 'Jan Jansen')
+        self.assertEqual(self.partner.mollie_mandate_account, 'NL55INGB0000000000')
+        self.assertEqual(self.partner.mollie_mandate_bic, 'INGBNL2A')
+        self.assertEqual(self.partner.mollie_mandate_reference, 'MOYEE-MD-001')
+        self.assertEqual(str(self.partner.mollie_mandate_signature_date), '2026-11-15')
+        self.assertTrue(self.partner.mollie_mandate_synced_at)
+
+        # Verify discovered customer & card mandate details saved on new_partner
+        self.assertEqual(new_partner.mollie_customer_id, 'cst_discovered_999')
+        self.assertEqual(new_partner.mollie_mandate_id, 'mdt_card_valid_02')
+        self.assertEqual(new_partner.mollie_mandate_status, 'valid')
+        self.assertEqual(new_partner.mollie_mandate_method, 'creditcard')
+        self.assertEqual(new_partner.mollie_mandate_holder, 'Alice Coffee')
+        self.assertEqual(new_partner.mollie_mandate_account, '**** 6787 (Mastercard)')
+        self.assertEqual(new_partner.mollie_mandate_card_expiry, '2029-05-31')
+        self.assertTrue(new_partner.mollie_mandate_synced_at)

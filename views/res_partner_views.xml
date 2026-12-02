@@ -9,6 +9,14 @@
                     <field name="mollie_customer_id" readonly="1"/>
                     <field name="mollie_mandate_id" readonly="1"/>
                     <field name="mollie_mandate_status" readonly="1"/>
+                    <field name="mollie_mandate_method" readonly="1" invisible="not mollie_mandate_method"/>
+                    <field name="mollie_mandate_holder" readonly="1" invisible="not mollie_mandate_holder"/>
+                    <field name="mollie_mandate_account" readonly="1" invisible="not mollie_mandate_account"/>
+                    <field name="mollie_mandate_bic" readonly="1" invisible="not mollie_mandate_bic"/>
+                    <field name="mollie_mandate_card_expiry" readonly="1" invisible="not mollie_mandate_card_expiry"/>
+                    <field name="mollie_mandate_reference" readonly="1" invisible="not mollie_mandate_reference"/>
+                    <field name="mollie_mandate_signature_date" readonly="1" invisible="not mollie_mandate_signature_date"/>
+                    <field name="mollie_mandate_synced_at" readonly="1" invisible="not mollie_mandate_synced_at"/>
 
                     <button name="action_fetch_mollie_mandate" type="object" string="Sync Mandate" class="oe_highlight"/>
                 </group>
