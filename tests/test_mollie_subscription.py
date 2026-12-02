@@ -1007,16 +1007,10 @@ class TestMollieSubscription(TransactionCase):
             'metadata': {'order_id': self.sale_order.id},
         }
 
+        from odoo.http import Response
         fake_request = MagicMock()
         fake_request.env = self.env
-
-        def _make_response(body, status=200):
-            r = MagicMock()
-            r.data = body
-            r.status_code = status
-            return r
-
-        fake_request.make_response.side_effect = _make_response
+        fake_request.make_response.side_effect = lambda body, status=200: Response(body, status=status)
 
         controller = MollieRecurringController()
         with patch('odoo.addons.mollie_recurring_payments.controllers.main.request', fake_request), \

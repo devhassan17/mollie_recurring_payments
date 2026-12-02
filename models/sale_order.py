@@ -765,12 +765,17 @@ class SaleOrder(models.Model):
         # skipped by the duplicate-charge guard, alert Finance via chatter + mail.activity.
         if skipped_duplicate_orders:
             self.env.flush_all()
+            AccountMove = self.env["account.move"].sudo()
             for order_id, prev_inv_ids in skipped_duplicate_orders.items():
                 order = self.browse(order_id)
+                order.order_line.invalidate_recordset(["invoice_lines"])
                 order.invalidate_recordset(["invoice_ids"])
-                new_invoices = order.invoice_ids.filtered(
-                    lambda inv: inv.id not in prev_inv_ids and inv.state in ("draft", "posted")
-                )
+                new_invoices = AccountMove.search([
+                    ("move_type", "=", "out_invoice"),
+                    ("state", "in", ("draft", "posted")),
+                    ("id", "not in", list(prev_inv_ids) or [0]),
+                    ("invoice_line_ids.sale_line_ids.order_id", "=", order.id),
+                ])
                 if new_invoices:
                     try:
                         with self.env.cr.savepoint():
@@ -973,10 +978,14 @@ class SaleOrder(models.Model):
         # Detect if Mollie's Idempotency-Key returned a payment already linked to a different invoice
         if pre_invoice_ids is not None:
             self.env.flush_all()
+            self.order_line.invalidate_recordset(["invoice_lines"])
             self.invalidate_recordset(["invoice_ids"])
-            new_invoices = self.invoice_ids.filtered(
-                lambda inv: inv.id not in pre_invoice_ids and inv.state in ("draft", "posted")
-            )
+            new_invoices = self.env["account.move"].sudo().search([
+                ("move_type", "=", "out_invoice"),
+                ("state", "in", ("draft", "posted")),
+                ("id", "not in", list(pre_invoice_ids) or [0]),
+                ("invoice_line_ids.sale_line_ids.order_id", "=", self.id),
+            ])
             existing_tx = self.env["payment.transaction"].sudo().search([
                 ("provider_reference", "=", payment_id),
                 ("provider_id.code", "=", "mollie"),
