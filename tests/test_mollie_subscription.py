@@ -276,10 +276,14 @@ class TestMollieSubscription(TransactionCase):
         self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
         self.assertEqual(self.invoice.mollie_payment_id, payment_id)
 
-        # payment.transaction must exist with provider=Mollie & provider_reference=tr_...
+        # payment.transaction must exist with provider=Mollie, provider_reference=tr_..., operation=offline, no sale_order_ids
         tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
         self.assertTrue(tx, "A payment.transaction must be created for the renewal")
         self.assertEqual(tx.provider_id, self.mollie_provider)
+        self.assertEqual(tx.provider_reference, payment_id)
+        self.assertEqual(tx.operation, 'offline')
+        self.assertFalse(tx.sale_order_ids, "Renewal tx must not populate sale_order_ids (avoids sale _post_process side effects)")
+        self.assertEqual(tx.mollie_subscription_order_id, self.sale_order)
         self.assertEqual(tx.state, 'done')
         self.assertIn(self.invoice, tx.invoice_ids)
 
@@ -459,8 +463,9 @@ class TestMollieSubscription(TransactionCase):
         self.assertEqual(self.invoice.payment_state, 'not_paid')
         self.assertAlmostEqual(self.invoice.amount_residual, 100.0, places=2)
 
-        # Transaction & Order status updated
+        # Transaction & Order status updated (done -> cancel explicitly for full chargeback)
         self.assertEqual(tx.state, 'cancel')
+        self.assertIn('charged_back', tx.state_message or '')
         self.assertEqual(tx.mollie_chargeback_status, 'full')
         self.assertEqual(self.sale_order.mollie_last_payment_status, 'charged_back')
         self.assertFalse(self.sale_order.mollie_last_payment_paid)
@@ -469,10 +474,14 @@ class TestMollieSubscription(TransactionCase):
             self.assertEqual(self.sale_order.subscription_state, '4_paused')
 
     # -------------------------------------------------------------------------
-    # Test 5: Partial chargeback logs & flags for Finance without reopening full invoice
+    # Test 5: Partial chargeback logs & creates Finance mail.activity without reopening
     # -------------------------------------------------------------------------
     def test_partial_chargeback_flags_finance_without_reopening(self):
-        """A partial chargeback flags the order & transaction for Finance and leaves the payment posted."""
+        """A partial chargeback flags the order & transaction, creates a Finance mail.activity
+        (idempotently), and leaves the payment posted."""
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.finance_user_id', str(self.env.user.id)
+        )
         payment_id = 'tr_cb_partial_001'
         self.sale_order.last_payment_id = payment_id
 
@@ -486,13 +495,16 @@ class TestMollieSubscription(TransactionCase):
         self.invoice.invalidate_recordset(['payment_state'])
         self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
 
-        self.sale_order._mollie_sync_payment_data(payment_id, {
+        partial_payload = {
             'id': payment_id,
             'status': 'paid',
             'method': 'creditcard',
             'amount': {'currency': self.currency.name, 'value': '100.00'},
             'amountChargedBack': {'currency': self.currency.name, 'value': '25.00'},
-        })
+        }
+        self.sale_order._mollie_sync_payment_data(payment_id, partial_payload)
+        # Replay to verify no duplicate activity is created
+        self.sale_order._mollie_sync_payment_data(payment_id, partial_payload)
 
         tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
         self.invoice.invalidate_recordset(['payment_state'])
@@ -500,6 +512,139 @@ class TestMollieSubscription(TransactionCase):
         self.assertTrue(self.sale_order.mollie_partial_chargeback)
         self.assertAlmostEqual(self.sale_order.mollie_charged_back_amount, 25.0, places=2)
         self.assertEqual(tx.mollie_chargeback_status, 'partial')
+
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', self.invoice.id),
+            ('summary', '=', f'Mollie Partial Chargeback: {payment_id}'),
+        ])
+        self.assertEqual(len(activities), 1, "Exactly one Finance activity must be created for a partial chargeback")
+        self.assertEqual(activities.user_id, self.env.user)
+
+    # -------------------------------------------------------------------------
+    # Test 5b: Legacy payment (Rabobank / Manual) is NOT auto-reversed; creates Finance activity
+    # -------------------------------------------------------------------------
+    def test_legacy_payment_not_auto_reversed_creates_finance_activity(self):
+        """A chargeback on a pre-upgrade legacy payment (Rabobank journal / no renewal payment.transaction)
+        must NOT be auto-cancelled or reversed; instead it updates order status and creates a Finance activity."""
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.finance_user_id', str(self.env.user.id)
+        )
+        payment_id = 'tr_legacy_cb_001'
+        self.sale_order.last_payment_id = payment_id
+
+        # Ensure Rabobank journal has a Manual inbound payment method line
+        rabo_line = self.rabo_journal.inbound_payment_method_line_ids[:1]
+        if not rabo_line:
+            manual_method = self.env['account.payment.method'].search([
+                ('payment_type', '=', 'inbound'), ('code', '=', 'manual'),
+            ], limit=1)
+            rabo_line = self.env['account.payment.method.line'].create({
+                'name': 'Manual Payment',
+                'payment_method_id': manual_method.id,
+                'journal_id': self.rabo_journal.id,
+            })
+
+        # Register a legacy payment directly on Rabobank (no payment.transaction)
+        reg = self.env['account.payment.register'].with_company(self.company).with_context(
+            active_model='account.move',
+            active_ids=self.invoice.ids,
+        ).sudo().create({
+            'payment_date': fields.Date.context_today(self),
+            'amount': 100.0,
+            'journal_id': self.rabo_journal.id,
+            'payment_method_line_id': rabo_line.id,
+        })
+        legacy_payment = reg._create_payments()
+        legacy_payment.sudo().write({'mollie_payment_id': payment_id})
+        self.invoice.invalidate_recordset(['payment_state'])
+        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+
+        # Trigger full chargeback
+        cb_payload = {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'amountChargedBack': {'currency': self.currency.name, 'value': '100.00'},
+        }
+        self.sale_order._mollie_sync_payment_data(payment_id, cb_payload)
+        # Replay to verify idempotency of Finance activity
+        self.sale_order._mollie_sync_payment_data(payment_id, cb_payload)
+
+        legacy_payment.invalidate_recordset()
+        self.assertNotEqual(legacy_payment.state, 'cancel', "Legacy Rabobank payment must NOT be auto-cancelled")
+        self.assertFalse(legacy_payment.mollie_reversal_move_id, "Legacy Rabobank payment must NOT be auto-reversed")
+
+        # Order status fields ARE updated
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'charged_back')
+        self.assertFalse(self.sale_order.mollie_last_payment_paid)
+        self.assertTrue(self.sale_order.mollie_last_payment_unpaid_since)
+
+        # Finance activity created idempotently
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', self.invoice.id),
+            ('summary', '=', f'Mollie Legacy Payment charged_back: {payment_id}'),
+        ])
+        self.assertEqual(len(activities), 1, "Exactly one Finance activity must be created for a legacy payment chargeback")
+        self.assertEqual(activities.user_id, self.env.user)
+
+    # -------------------------------------------------------------------------
+    # Test 5c: Live-charge safety guard blocks non-test keys outside production
+    # -------------------------------------------------------------------------
+    def test_safety_guard_blocks_live_key_outside_production(self):
+        """Ensure live Mollie API keys can NEVER be used when provider is disabled/test
+        or database.is_neutralized / require_test_key is enabled."""
+        if 'mollie_api_key' not in self.mollie_provider._fields:
+            return
+
+        ICP = self.env['ir.config_parameter'].sudo()
+        ICP.set_param('database.is_neutralized', 'False')
+        ICP.set_param('mollie_recurring_payments.require_test_key', 'False')
+
+        # 1. Disabled provider -> always blocked for charges even with test_ key
+        self.mollie_provider.write({'state': 'disabled', 'mollie_api_key': 'test_abc123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        self.assertIsNone(key)
+        self.assertIn('disabled', (reason or '').lower())
+
+        # 2. Test mode + live_ key -> BLOCKED
+        self.mollie_provider.write({'state': 'test', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        self.assertIsNone(key)
+        self.assertIn("test_", reason or '')
+
+        # 3. Test mode + test_ key -> ALLOWED
+        self.mollie_provider.write({'state': 'test', 'mollie_api_key': 'test_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        self.assertEqual(key, 'test_secret123')
+        self.assertIsNone(reason)
+
+        # 4. Enabled provider + database.is_neutralized=True + live_ key -> BLOCKED
+        ICP.set_param('database.is_neutralized', 'True')
+        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        self.assertIsNone(key)
+
+        # 5. Enabled provider + database.is_neutralized=True + test_ key -> ALLOWED
+        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'test_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        self.assertEqual(key, 'test_secret123')
+
+        # 6. Enabled provider + require_test_key=True + live_ key -> BLOCKED
+        ICP.set_param('database.is_neutralized', 'False')
+        ICP.set_param('mollie_recurring_payments.require_test_key', 'True')
+        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        self.assertIsNone(key)
+
+        # 7. Production (enabled, not neutralized, require_test_key=False) + live_ key -> ALLOWED
+        ICP.set_param('mollie_recurring_payments.require_test_key', 'False')
+        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        self.assertEqual(key, 'live_secret123')
+        self.assertIsNone(reason)
 
     # -------------------------------------------------------------------------
     # Test 6: Duplicate webhooks / polls are strictly idempotent

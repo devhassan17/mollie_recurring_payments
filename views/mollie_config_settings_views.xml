@@ -59,6 +59,47 @@
                                     </div>
                                 </div>
                             </div>
+
+                            <div class="col-12 col-lg-6">
+                                <div class="o_setting_box">
+                                    <div class="o_setting_left_pane">
+                                        <field name="mollie_require_test_key"/>
+                                    </div>
+                                    <div class="o_setting_right_pane">
+                                        <label for="mollie_require_test_key" class="o_form_label"/>
+                                        <div class="text-muted">
+                                            Force all Mollie renewal charges to require an API key
+                                            starting with 'test_'. Also automatically enforced whenever
+                                            the database is neutralized (Odoo.sh staging/dev) or the
+                                            Mollie provider is in Test Mode.
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="col-12 col-lg-6">
+                                <div class="o_setting_box">
+                                    <div class="o_setting_left_pane"/>
+                                    <div class="o_setting_right_pane">
+                                        <label for="mollie_finance_user_id" class="o_form_label"/>
+                                        <div class="text-muted">
+                                            Assignee (or fallback group) for Finance To-Do activities
+                                            created on partial chargebacks and failures/chargebacks of
+                                            legacy pre-upgrade payments.
+                                        </div>
+                                        <div class="content-group mt8">
+                                            <div class="row">
+                                                <label for="mollie_finance_user_id" string="Finance User" class="col-lg-4 o_light_label"/>
+                                                <field name="mollie_finance_user_id" class="col-lg-8"/>
+                                            </div>
+                                            <div class="row mt4">
+                                                <label for="mollie_finance_group_id" string="Fallback Group" class="col-lg-4 o_light_label"/>
+                                                <field name="mollie_finance_group_id" class="col-lg-8"/>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
 
                     </div>

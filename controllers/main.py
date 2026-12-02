@@ -136,9 +136,13 @@ class MollieRecurringController(http.Controller):
             tx.provider_id if (tx and tx.provider_id and tx.provider_id.mollie_api_key)
             else self._get_scoped_mollie_provider(company_id=company_id)
         )
-        api_key = mollie_provider.mollie_api_key if mollie_provider else False
+        api_key, block_reason = request.env['sale.order'].sudo()._mollie_get_safe_api_key(
+            mollie_provider, for_charge=False
+        )
         if not api_key:
-            _logger.error("Subscription webhook: Mollie API key missing (company_id=%s)!", company_id)
+            _logger.error(
+                "Subscription webhook blocked (company_id=%s): %s", company_id, block_reason
+            )
             return "ok"
 
         # Always verify current payment state directly from Mollie (never trust webhook payload)

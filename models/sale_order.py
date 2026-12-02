@@ -205,6 +205,171 @@ class SaleOrder(models.Model):
         )
         return str(param).strip().lower() in ('1', 'true', 'yes')
 
+    def _is_mollie_test_key_required(self, provider=None):
+        """
+        Return True whenever live Mollie API keys must be blocked:
+        - database.is_neutralized is True (automatically set by Odoo.sh on staging/dev)
+        - mollie_recurring_payments.require_test_key is True
+        - Mollie payment.provider state is not 'enabled' (e.g. 'test' or 'disabled')
+        """
+        ICP = self.env['ir.config_parameter'].sudo()
+        is_neutralized = str(ICP.get_param('database.is_neutralized', 'False')).strip().lower() in ('1', 'true', 'yes')
+        require_test = str(ICP.get_param('mollie_recurring_payments.require_test_key', 'False')).strip().lower() in ('1', 'true', 'yes')
+        if is_neutralized or require_test:
+            return True
+        if provider and provider.state != 'enabled':
+            return True
+        return False
+
+    def _mollie_get_safe_api_key(self, provider, for_charge=True):
+        """
+        Validate the Mollie provider state and API key before making API requests.
+        Odoo 18 payment_mollie stores a single `mollie_api_key` field regardless of state.
+        Safety rules:
+        - If provider is missing or disabled (when charging), block completely.
+        - If non-production (database.is_neutralized / require_test_key) or provider.state != 'enabled',
+          ONLY accept an API key starting with 'test_'; refuse any live key and log clearly.
+
+        Returns:
+            tuple(api_key_or_None, block_reason_or_None)
+        """
+        if not provider:
+            return (None, "No Mollie payment provider configured for this company.")
+        if for_charge and provider.state == "disabled":
+            return (None, f"Mollie provider '{provider.name}' is disabled (state='disabled').")
+
+        api_key = (getattr(provider, "mollie_api_key", False) or "").strip()
+        if not api_key:
+            return (None, f"Mollie API key is empty on provider '{provider.name}'.")
+
+        if self._is_mollie_test_key_required(provider=provider):
+            if not api_key.startswith("test_"):
+                ICP = self.env['ir.config_parameter'].sudo()
+                is_neutralized = ICP.get_param('database.is_neutralized', 'False')
+                require_test = ICP.get_param('mollie_recurring_payments.require_test_key', 'False')
+                return (
+                    None,
+                    f"Non-test Mollie API key blocked in non-production/test mode "
+                    f"(provider.state={provider.state!r}, database.is_neutralized={is_neutralized!r}, "
+                    f"require_test_key={require_test!r}). Key must start with 'test_'.",
+                )
+
+        return (api_key, None)
+
+    def _mollie_get_finance_activity_user(self):
+        """
+        Resolve the res.users assignee for Finance To-Do activities:
+        1. Configured mollie_recurring_payments.finance_user_id
+        2. Active user in configured mollie_recurring_payments.finance_group_id
+        3. Active user in Accounting Manager / Billing group (company-scoped when possible)
+        4. Fallback to order salesperson or current user.
+        """
+        ICP = self.env['ir.config_parameter'].sudo()
+        Users = self.env['res.users'].sudo()
+        company = self.company_id if len(self) == 1 and self.company_id else self.env.company
+        bot_user = self.env.ref('base.user_root', raise_if_not_found=False)
+        bot_id = bot_user.id if bot_user else 1
+
+        # 1. Explicit configured user
+        user_param = ICP.get_param('mollie_recurring_payments.finance_user_id')
+        if user_param:
+            try:
+                user = Users.browse(int(user_param))
+                if user.exists() and user.active:
+                    return user
+            except (ValueError, TypeError):
+                pass
+
+        # 2. Explicit configured group
+        def _pick_user_from_group(group):
+            if not group or not group.exists():
+                return Users.browse()
+            candidates = group.users.filtered(lambda u: u.active and not u.share and u.id != bot_id)
+            in_company = candidates.filtered(lambda u: company in u.company_ids or u.company_id == company)
+            return (in_company or candidates).sorted('id')[:1]
+
+        group_param = ICP.get_param('mollie_recurring_payments.finance_group_id')
+        if group_param:
+            try:
+                grp = self.env['res.groups'].sudo().browse(int(group_param))
+                user = _pick_user_from_group(grp)
+                if user:
+                    return user
+            except (ValueError, TypeError):
+                pass
+
+        # 3. Standard Accounting Manager / Billing groups
+        for xmlid in ('account.group_account_manager', 'account.group_account_invoice'):
+            grp = self.env.ref(xmlid, raise_if_not_found=False)
+            user = _pick_user_from_group(grp)
+            if user:
+                return user
+
+        # 4. Safe fallback
+        if len(self) == 1 and self.user_id and self.user_id.active:
+            return self.user_id
+        return self.env.user
+
+    def _mollie_schedule_finance_activity(self, record, summary, note):
+        """
+        Create a mail.activity To-Do for Finance on `record` (invoice preferred, else sale.order).
+        Idempotent by (res_model, res_id, summary) so duplicate webhooks/polls never duplicate tasks.
+        """
+        target = record if (record and hasattr(record, 'activity_schedule')) else self
+        if not target or not hasattr(target, 'activity_schedule'):
+            return self.env['mail.activity']
+
+        Activity = self.env['mail.activity'].sudo()
+        existing = Activity.search([
+            ('res_model', '=', target._name),
+            ('res_id', '=', target.id),
+            ('summary', '=', summary),
+        ], limit=1)
+        if existing:
+            return existing
+
+        user = self._mollie_get_finance_activity_user()
+        todo_type = self.env.ref('mail.mail_activity_data_todo', raise_if_not_found=False)
+        if not todo_type:
+            todo_type = self.env['mail.activity.type'].sudo().search([], limit=1)
+
+        if not todo_type:
+            _logger.warning("⚠️ Could not create Finance mail.activity (no mail.activity.type found).")
+            return Activity.browse()
+
+        return target.sudo().activity_schedule(
+            activity_type_id=todo_type.id,
+            summary=summary,
+            note=note,
+            user_id=user.id,
+            date_deadline=fields.Date.context_today(self),
+        )
+
+    def _mollie_is_payment_auto_reversible(self, payment, tx=None):
+        """
+        Return True ONLY if `payment` was created by the new payment.transaction flow on the
+        Mollie provider's configured journal using the Mollie payment method line.
+        Legacy pre-upgrade payments (e.g. Manual Payment on Rabobank journal 13 / 113002)
+        return False so Finance can review them manually without risking double-reversals.
+        """
+        payment = payment.sudo()
+        pay_tx = (
+            payment.payment_transaction_id
+            if 'payment_transaction_id' in payment._fields
+            else self.env['payment.transaction']
+        )
+        if not pay_tx and tx and tx.payment_id == payment:
+            pay_tx = tx
+        if not pay_tx or pay_tx.provider_code != 'mollie' or not pay_tx.mollie_subscription_order_id:
+            return False
+
+        provider = pay_tx.provider_id
+        if not provider or not provider.journal_id or payment.journal_id != provider.journal_id:
+            return False
+        if not payment.payment_method_line_id or payment.payment_method_line_id.payment_provider_id != provider:
+            return False
+        return True
+
     def _get_mollie_webhook_url(self):
         """Build the public subscription webhook URL from web.base.url, or False if local/unset."""
         base_url = (
@@ -493,12 +658,13 @@ class SaleOrder(models.Model):
                     continue
 
             mollie_provider = order._get_mollie_provider(company=order.company_id)
-            if not mollie_provider or not mollie_provider.mollie_api_key:
-                _logger.error("❌ Mollie API key missing for company %s", order.company_id.name)
+            api_key, block_reason = order._mollie_get_safe_api_key(mollie_provider, for_charge=True)
+            if not api_key:
+                _logger.error("🛑 Skipping Mollie charge for %s (company %s): %s", order.name, order.company_id.name, block_reason)
                 continue
 
             headers = {
-                "Authorization": f"Bearer {mollie_provider.mollie_api_key}",
+                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             }
 
@@ -1146,18 +1312,35 @@ class SaleOrder(models.Model):
             payments |= tx.payment_id.sudo()
 
         reversed_descriptions = []
+        legacy_skipped_payments = self.env["account.payment"]
         affected_invoices = self.env["account.move"]
         if invoice:
             affected_invoices |= invoice
         if tx and tx.invoice_ids:
             affected_invoices |= tx.invoice_ids
 
-        # Step 1: Reverse/cancel every active payment. Exceptions MUST NOT be swallowed silently.
+        # Step 1: Only auto-reverse payments created by the new payment.transaction flow on the
+        # Mollie journal. Legacy payments (e.g. Manual Payment on Rabobank journal 13 / 113002)
+        # are NEVER auto-cancelled/reversed; instead we alert Finance via chatter + mail.activity.
         for pay in payments:
             if pay.move_id:
-                # Capture any invoices currently reconciled with this payment before unreconciling
                 reconciled_inv = pay.reconciled_invoice_ids if "reconciled_invoice_ids" in pay._fields else self.env["account.move"]
                 affected_invoices |= reconciled_inv
+
+            if not self._mollie_is_payment_auto_reversible(pay, tx=tx):
+                if pay.state != "cancel" and (not pay.move_id or pay.move_id.state != "cancel") and not pay.mollie_reversal_move_id:
+                    legacy_skipped_payments |= pay
+                    _logger.warning(
+                        "⚠️ Skipping automatic reversal of legacy payment %s (journal=%s, method=%s) "
+                        "for Mollie payment %s (%s) — flagging for Finance.",
+                        pay.name,
+                        pay.journal_id.display_name,
+                        pay.payment_method_line_id.display_name if pay.payment_method_line_id else "N/A",
+                        payment_id,
+                        status,
+                    )
+                continue
+
             outcome, rev_move = self._mollie_reverse_or_cancel_payment(pay, payment_id, status)
             if outcome == "cancelled":
                 reversed_descriptions.append(f"{pay.name} (cancelled)")
@@ -1208,14 +1391,22 @@ class SaleOrder(models.Model):
                 self.sudo().write({"subscription_state": "4_paused"})
                 auto_paused = True
 
-        # Step 5: Chatter logging (avoid duplicate spam if already processed with same status & no new reversal)
-        if reversed_descriptions or old_status != status or auto_paused:
+        # Step 5: Chatter logging + Finance mail.activity for legacy payments
+        if reversed_descriptions or legacy_skipped_payments or old_status != status or auto_paused:
             inv_list = ", ".join(affected_invoices.mapped("name")) if affected_invoices else "N/A"
             lines = [f"🔴 Mollie payment {payment_id} status is '{status}'."]
             if reversed_descriptions:
                 lines.append(f"Odoo payment(s) updated: {', '.join(reversed_descriptions)}.")
                 lines.append(f"Invoice(s) reopened to Not Paid: {inv_list}.")
-            elif affected_invoices:
+            if legacy_skipped_payments:
+                legacy_info = ", ".join(
+                    f"{p.name} ({p.journal_id.display_name})" for p in legacy_skipped_payments
+                )
+                lines.append(
+                    f"⚠️ Legacy pre-upgrade payment(s) NOT auto-reversed (Finance review required): {legacy_info}. "
+                    f"Invoice(s): {inv_list}."
+                )
+            elif not reversed_descriptions and affected_invoices:
                 lines.append(f"Invoice(s) remain open: {inv_list}.")
             if auto_paused:
                 lines.append("⏸️ Subscription automatically paused (subscription_state = '4_paused').")
@@ -1227,6 +1418,28 @@ class SaleOrder(models.Model):
                         body=(
                             f"🔴 Reopened due to Mollie payment {payment_id} ({status}). "
                             f"Reversed payment(s): {', '.join(reversed_descriptions)}."
+                        )
+                    )
+
+            if legacy_skipped_payments:
+                legacy_info = ", ".join(
+                    f"{p.name} ({p.journal_id.display_name})" for p in legacy_skipped_payments
+                )
+                activity_target = affected_invoices[:1] or self
+                activity_summary = f"Mollie Legacy Payment {status}: {payment_id}"
+                activity_note = (
+                    f"<p>Mollie reported <b>{status}</b> for legacy renewal payment <b>{payment_id}</b> "
+                    f"on subscription <b>{self.name}</b> (Invoice: {inv_list}).</p>"
+                    f"<p>Legacy Odoo payment(s) <b>{legacy_info}</b> were <b>NOT</b> automatically "
+                    f"cancelled/reversed because Finance may have already moved them manually from 113002 to 103001. "
+                    f"Please review and unreconcile/reverse manually as appropriate.</p>"
+                )
+                self._mollie_schedule_finance_activity(activity_target, activity_summary, activity_note)
+                for inv in affected_invoices:
+                    inv.message_post(
+                        body=(
+                            f"⚠️ Mollie reported '{status}' for legacy payment {payment_id} ({legacy_info}). "
+                            f"Not auto-reversed — Finance activity created for manual review."
                         )
                     )
 
@@ -1309,15 +1522,26 @@ class SaleOrder(models.Model):
                     "⚠️ Partial chargeback detected for order %s / payment %s: %.2f of %.2f %s — flagged for Finance.",
                     self.name, payment_id, charged_back_amount, amount_value, self.currency_id.name or "EUR",
                 )
+                currency_name = self.currency_id.name or "EUR"
                 msg = (
                     f"⚠️ Partial chargeback reported by Mollie for payment {payment_id}: "
-                    f"{charged_back_amount:.2f} {self.currency_id.name or 'EUR'} of {amount_value:.2f}. "
+                    f"{charged_back_amount:.2f} {currency_name} of {amount_value:.2f}. "
                     f"Invoice was NOT automatically reopened — Finance review required."
                 )
                 self.message_post(body=msg)
                 inv = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True)
                 if inv:
                     inv.message_post(body=msg)
+                activity_target = inv or self
+                activity_summary = f"Mollie Partial Chargeback: {payment_id}"
+                activity_note = (
+                    f"<p>Mollie reported a <b>partial chargeback</b> of "
+                    f"<b>{charged_back_amount:.2f} {currency_name}</b> (out of {amount_value:.2f} {currency_name}) "
+                    f"for payment <b>{payment_id}</b> on subscription <b>{self.name}</b>"
+                    f"{f' (Invoice: {inv.name})' if inv else ''}.</p>"
+                    f"<p>The payment was NOT automatically reversed. Please review and reconcile the partial dispute.</p>"
+                )
+                self._mollie_schedule_finance_activity(activity_target, activity_summary, activity_note)
             return True
 
         # 2. Confirmed PAID — strictly ONLY status == 'paid'
@@ -1403,10 +1627,11 @@ class SaleOrder(models.Model):
 
         company = (tx.company_id if tx else False) or self.company_id
         mollie_provider = self._get_mollie_provider(company=company)
-        api_key = getattr(mollie_provider, "mollie_api_key", False)
+        api_key, block_reason = self._mollie_get_safe_api_key(mollie_provider, for_charge=False)
         if not api_key:
             _logger.warning(
-                "❌ Mollie API key missing for order %s (Company: %s)", self.name, company.name
+                "🛑 Skipping Mollie status fetch for order %s / payment %s (Company: %s): %s",
+                self.name, payment_id, company.name, block_reason,
             )
             return False
 

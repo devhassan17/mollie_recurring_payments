@@ -26,3 +26,34 @@ class ResConfigSettings(models.TransientModel):
             "Leave disabled if an existing Odoo Automated Action already pauses subscriptions."
         ),
     )
+
+    mollie_require_test_key = fields.Boolean(
+        string="Require Mollie test_ API key only",
+        config_parameter='mollie_recurring_payments.require_test_key',
+        default=False,
+        help=(
+            "Safety lock: when enabled (or when database.is_neutralized is True, or the Mollie "
+            "provider is in Test Mode), Mollie recurring charges are only allowed with an API key "
+            "starting with 'test_'. Live keys are blocked and logged."
+        ),
+    )
+
+    mollie_finance_user_id = fields.Many2one(
+        'res.users',
+        string="Finance Activity Assignee",
+        config_parameter='mollie_recurring_payments.finance_user_id',
+        help=(
+            "User assigned to Finance To-Do activities created for partial chargebacks and "
+            "chargebacks/failures on legacy pre-upgrade payments."
+        ),
+    )
+
+    mollie_finance_group_id = fields.Many2one(
+        'res.groups',
+        string="Finance Activity Group (Fallback)",
+        config_parameter='mollie_recurring_payments.finance_group_id',
+        help=(
+            "Fallback security group used to pick an active Finance user when no specific "
+            "Finance Activity Assignee is configured. Defaults to Accounting Manager if unset."
+        ),
+    )
