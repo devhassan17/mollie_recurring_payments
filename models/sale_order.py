@@ -642,6 +642,10 @@ class SaleOrder(models.Model):
         webhook_url = self._get_mollie_webhook_url()
         charged_orders = self.env["sale.order"]
         charged_payloads = {}
+        # Track orders skipped by the same-day duplicate guard (Issue 11) so if super() still
+        # generates a new renewal invoice on the same date, we alert Finance instead of staying silent.
+        skipped_duplicate_orders = {}
+        charged_pre_invoice_ids = {}
 
         for order in orders:
             if order._is_subscription_charge_blocked():
@@ -652,10 +656,13 @@ class SaleOrder(models.Model):
             if order.mollie_last_charged_date == today:
                 if order.mollie_last_payment_status not in MOLLIE_TERMINAL_FAILURE_STATUSES:
                     _logger.warning(
-                        "⏭️ Order %s already processed today (%s). Skipping to prevent duplication.",
+                        "⏭️ Order %s already processed today (%s). Skipping charge to prevent duplication.",
                         order.name, order.last_payment_id,
                     )
+                    skipped_duplicate_orders[order.id] = set(order.invoice_ids.ids)
                     continue
+
+            charged_pre_invoice_ids[order.id] = set(order.invoice_ids.ids)
 
             mollie_provider = order._get_mollie_provider(company=order.company_id)
             api_key, block_reason = order._mollie_get_safe_api_key(mollie_provider, for_charge=True)
@@ -743,7 +750,10 @@ class SaleOrder(models.Model):
             for order in charged_orders:
                 try:
                     with self.env.cr.savepoint():
-                        order._reconcile_with_mollie_payment(payment_data=charged_payloads.get(order.id))
+                        order._reconcile_with_mollie_payment(
+                            payment_data=charged_payloads.get(order.id),
+                            pre_invoice_ids=charged_pre_invoice_ids.get(order.id),
+                        )
                 except Exception:
                     _logger.exception(
                         "⚠️ Failed to process Mollie renewal transaction for order %s — "
@@ -751,7 +761,60 @@ class SaleOrder(models.Model):
                         order.name,
                     )
 
+        # Issue 11: If a same-day duplicate renewal created a new invoice while charging was
+        # skipped by the duplicate-charge guard, alert Finance via chatter + mail.activity.
+        if skipped_duplicate_orders:
+            self.env.flush_all()
+            for order_id, prev_inv_ids in skipped_duplicate_orders.items():
+                order = self.browse(order_id)
+                order.invalidate_recordset(["invoice_ids"])
+                new_invoices = order.invoice_ids.filtered(
+                    lambda inv: inv.id not in prev_inv_ids and inv.state in ("draft", "posted")
+                )
+                if new_invoices:
+                    try:
+                        with self.env.cr.savepoint():
+                            order._mollie_alert_same_day_duplicate_invoice(
+                                new_invoices,
+                                payment_id=order.last_payment_id,
+                                renewal_date=today,
+                            )
+                    except Exception:
+                        _logger.exception(
+                            "⚠️ Failed to post same-day duplicate renewal alert for order %s", order.name
+                        )
+
         return res
+
+    def _mollie_alert_same_day_duplicate_invoice(self, new_invoices, payment_id=False, renewal_date=None):
+        """
+        Post chatter warnings and schedule a Finance mail.activity when a second renewal
+        invoice is created on the same date as an existing Mollie charge (Issue 11).
+        """
+        self.ensure_one()
+        inv_names = ", ".join(new_invoices.mapped("name"))
+        date_str = str(renewal_date or fields.Date.today())
+        msg = (
+            f"⚠️ Mollie renewal charge skipped (same-day duplicate guard) for {inv_names}.\n"
+            f"Subscription {self.name} was already charged on {date_str} "
+            f"(Mollie payment {payment_id or 'N/A'}, status={self.mollie_last_payment_status or 'N/A'}).\n"
+            f"No new Mollie charge or payment transaction was created — Finance review required "
+            f"(collect manually or cancel duplicate invoice)."
+        )
+        self.message_post(body=msg)
+        for inv in new_invoices:
+            inv.message_post(body=msg)
+            self._mollie_schedule_finance_activity(
+                inv,
+                summary=f"Mollie Renewal Charge Skipped (Same-Day Duplicate): {inv.name}",
+                note=(
+                    f"<p>A second renewal invoice <b>{inv.name}</b> was generated on <b>{date_str}</b> "
+                    f"for subscription <b>{self.name}</b>, which was already charged via Mollie payment "
+                    f"<b>{payment_id or 'N/A'}</b>.</p>"
+                    f"<p>No automatic Mollie payment was created to prevent double-billing. "
+                    f"Please collect manually or cancel the duplicate invoice.</p>"
+                ),
+            )
 
     def _subscription_post_success_free_renewal(self):
         """
@@ -892,18 +955,39 @@ class SaleOrder(models.Model):
         )
         return tx
 
-    def _reconcile_with_mollie_payment(self, payment_data=None):
+    def _reconcile_with_mollie_payment(self, payment_data=None, pre_invoice_ids=None):
         """
         Called right after standard subscription invoice creation in _cron_recurring_create_invoice.
         Always creates the Mollie payment.transaction for the renewal invoice:
         - If status == 'paid': finalizes transaction & posts PMOLLI/... payment on Mollie journal.
         - If status in ('pending', 'open', 'authorized'): marks transaction pending; invoice stays OPEN.
         - If status in terminal failure states: runs unified failure handler.
+        - If Mollie returned an idempotent payment_id already tied to an earlier invoice while a
+          brand-new invoice was just created (Issue 11), alerts Finance via chatter + activity.
         """
         self.ensure_one()
         payment_id = self.last_payment_id
         if not payment_id:
             return
+
+        # Detect if Mollie's Idempotency-Key returned a payment already linked to a different invoice
+        if pre_invoice_ids is not None:
+            self.env.flush_all()
+            self.invalidate_recordset(["invoice_ids"])
+            new_invoices = self.invoice_ids.filtered(
+                lambda inv: inv.id not in pre_invoice_ids and inv.state in ("draft", "posted")
+            )
+            existing_tx = self.env["payment.transaction"].sudo().search([
+                ("provider_reference", "=", payment_id),
+                ("provider_id.code", "=", "mollie"),
+            ], limit=1)
+            if new_invoices and existing_tx and existing_tx.invoice_ids and not (new_invoices & existing_tx.invoice_ids):
+                self._mollie_alert_same_day_duplicate_invoice(
+                    new_invoices,
+                    payment_id=payment_id,
+                    renewal_date=self.mollie_last_charged_date or fields.Date.today(),
+                )
+                return
 
         status = (payment_data or {}).get("status") or self.mollie_last_payment_status
         mollie_method_code = (payment_data or {}).get("method")
@@ -1751,11 +1835,9 @@ class SaleOrder(models.Model):
                     order.last_payment_id,
                     raise_on_error=is_interactive_single,
                 )
-            except UserError:
-                raise
             except Exception as err:
                 raise UserError(_(
-                    "Failed to refresh/sync Mollie payment %s for %s: %s",
+                    "Mollie sync failed for %s (%s): %s",
                     order.last_payment_id, order.name, err,
                 )) from err
 

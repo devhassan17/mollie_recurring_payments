@@ -195,10 +195,16 @@ class TestMollieSubscription(TransactionCase):
                 self.mollie_provider.payment_method_ids = [(4, pm.id)]
 
         # Ensure deterministic config parameters and isolate from DB-level sale.order automations
+        self.finance_user = self.env['res.users'].sudo().search([
+            ('active', '=', True),
+            ('share', '=', False),
+            ('id', '!=', 1),
+        ], order='id asc', limit=1) or self.env.user
         ICP = self.env['ir.config_parameter'].sudo()
         ICP.set_param('mollie_recurring_payments.auto_pause_on_failure', 'False')
         ICP.set_param('mollie_recurring_payments.require_test_key', 'False')
         ICP.set_param('mollie_recurring_payments.mollie_recurring_company_id', str(self.company.id))
+        ICP.set_param('mollie_recurring_payments.finance_user_id', str(self.finance_user.id))
         if 'base.automation' in self.env:
             self.env['base.automation'].sudo().search([
                 ('model_id.model', '=', 'sale.order'),
@@ -261,7 +267,9 @@ class TestMollieSubscription(TransactionCase):
             order_vals['plan_id'] = self.plan.id
 
         order = self.env['sale.order'].create(order_vals)
-        order.action_confirm()
+        # Avoid unmocked outbound Mollie mandate GET during test order confirmation
+        with patch.object(type(self.partner), 'action_fetch_mollie_mandate'):
+            order.action_confirm()
         if 'subscription_state' in order._fields:
             order.sudo().write({'subscription_state': '3_progress'})
 
@@ -501,7 +509,7 @@ class TestMollieSubscription(TransactionCase):
         """A partial chargeback flags the order & transaction, creates a Finance mail.activity
         (idempotently), and leaves the payment posted."""
         self.env['ir.config_parameter'].sudo().set_param(
-            'mollie_recurring_payments.finance_user_id', str(self.env.user.id)
+            'mollie_recurring_payments.finance_user_id', str(self.finance_user.id)
         )
         payment_id = 'tr_cb_partial_001'
         self.sale_order.last_payment_id = payment_id
@@ -546,7 +554,7 @@ class TestMollieSubscription(TransactionCase):
             ('summary', '=', f'Mollie Partial Chargeback: {payment_id}'),
         ])
         self.assertEqual(len(activities), 1, "Exactly one Finance activity must be created for a partial chargeback")
-        self.assertEqual(activities.user_id, self.env.user)
+        self.assertEqual(activities.user_id, self.finance_user)
 
     # -------------------------------------------------------------------------
     # Test 5b: Legacy payment (Rabobank / Manual) is NOT auto-reversed; creates Finance activity
@@ -555,7 +563,7 @@ class TestMollieSubscription(TransactionCase):
         """A chargeback on a pre-upgrade legacy payment (Rabobank journal / no renewal payment.transaction)
         must NOT be auto-cancelled or reversed; instead it updates order status and creates a Finance activity."""
         self.env['ir.config_parameter'].sudo().set_param(
-            'mollie_recurring_payments.finance_user_id', str(self.env.user.id)
+            'mollie_recurring_payments.finance_user_id', str(self.finance_user.id)
         )
         payment_id = 'tr_legacy_cb_001'
         self.sale_order.last_payment_id = payment_id
@@ -577,7 +585,7 @@ class TestMollieSubscription(TransactionCase):
             active_model='account.move',
             active_ids=self.invoice.ids,
         ).sudo().create({
-            'payment_date': fields.Date.context_today(self),
+            'payment_date': fields.Date.today(),
             'amount': 100.0,
             'journal_id': self.rabo_journal.id,
             'payment_method_line_id': rabo_line.id,
@@ -621,7 +629,7 @@ class TestMollieSubscription(TransactionCase):
             ('summary', '=', f'Mollie Legacy Payment charged_back: {payment_id}'),
         ])
         self.assertEqual(len(activities), 1, "Exactly one Finance activity must be created for a legacy payment chargeback")
-        self.assertEqual(activities.user_id, self.env.user)
+        self.assertEqual(activities.user_id, self.finance_user)
 
     # -------------------------------------------------------------------------
     # Test 5c: Live-charge safety guard blocks non-test keys outside production
@@ -878,7 +886,8 @@ class TestMollieSubscription(TransactionCase):
         if self.plan and 'plan_id' in self.env['sale.order']._fields:
             sub_order_vals['plan_id'] = self.plan.id
         sub_order = self.env['sale.order'].create(sub_order_vals)
-        sub_order.action_confirm()
+        with patch.object(type(self.partner), 'action_fetch_mollie_mandate'):
+            sub_order.action_confirm()
 
         def _fake_get(partner_self, url, headers, timeout=15, max_retries=3):
             resp = MagicMock()
@@ -961,3 +970,146 @@ class TestMollieSubscription(TransactionCase):
         self.assertEqual(new_partner.mollie_mandate_account, '**** 6787 (Mastercard)')
         self.assertEqual(new_partner.mollie_mandate_card_expiry, '2029-05-31')
         self.assertTrue(new_partner.mollie_mandate_synced_at)
+
+    # -------------------------------------------------------------------------
+    # Test 11: Bug 2c — Webhook returns HTTP 500 + creates Finance activity + preserves status
+    # -------------------------------------------------------------------------
+    def test_webhook_failure_returns_http_500_and_creates_finance_activity(self):
+        """When _mollie_sync_payment_data raises during /mollie/subscription/webhook:
+        - Controller returns HTTP 500 so Mollie retries automatically,
+        - Inner savepoint rolls back so mollie_last_payment_status stays unchanged ('paid'),
+        - Exactly 1 Finance mail.activity ('Mollie Sync/Reversal Failed: tr_...') is created,
+        - Error note is posted in order chatter."""
+        from odoo.addons.mollie_recurring_payments.controllers.main import MollieRecurringController
+
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.finance_user_id', str(self.finance_user.id)
+        )
+        payment_id = 'tr_webhook_500_001'
+        self.sale_order.last_payment_id = payment_id
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        })
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'paid')
+
+        mock_get_resp = MagicMock()
+        mock_get_resp.status_code = 200
+        mock_get_resp.content = b'{}'
+        mock_get_resp.json.return_value = {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'amountChargedBack': {'currency': self.currency.name, 'value': '100.00'},
+            'metadata': {'order_id': self.sale_order.id},
+        }
+
+        fake_request = MagicMock()
+        fake_request.env = self.env
+
+        def _make_response(body, status=200):
+            r = MagicMock()
+            r.data = body
+            r.status_code = status
+            return r
+
+        fake_request.make_response.side_effect = _make_response
+
+        controller = MollieRecurringController()
+        with patch('odoo.addons.mollie_recurring_payments.controllers.main.request', fake_request), \
+             patch('odoo.addons.mollie_recurring_payments.controllers.main.requests.get', return_value=mock_get_resp), \
+             patch.object(type(self.sale_order), '_mollie_sync_payment_data', side_effect=UserError("Period hard locked")):
+            response = controller.handle_subscription_webhook(id=payment_id)
+
+        self.assertEqual(response.status_code, 500, "Webhook must return HTTP 500 on sync/reversal failure so Mollie retries")
+        self.sale_order.invalidate_recordset()
+        self.assertEqual(
+            self.sale_order.mollie_last_payment_status,
+            'paid',
+            "mollie_last_payment_status must stay unchanged when sync rolls back",
+        )
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', self.sale_order.id),
+            ('summary', '=', f'Mollie Sync/Reversal Failed: {payment_id}'),
+        ])
+        self.assertEqual(len(activities), 1, "Finance activity must be created on webhook processing failure")
+        self.assertEqual(activities.user_id, self.finance_user)
+
+    # -------------------------------------------------------------------------
+    # Test 12: Issue 11 — Second renewal on same date alerts Finance instead of silent skip
+    # -------------------------------------------------------------------------
+    def test_same_day_second_renewal_alerts_finance_instead_of_silent_skip(self):
+        """If an order already charged today is renewed a second time on the same day,
+        no duplicate Mollie charge is sent AND Finance gets a chatter warning + mail.activity."""
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.finance_user_id', str(self.finance_user.id)
+        )
+        today = fields.Date.today()
+        first_payment_id = 'tr_first_today_001'
+
+        # Mark order as already charged & paid today, with next_invoice_date reset to today
+        order_vals = {
+            'last_payment_id': first_payment_id,
+            'mollie_last_payment_status': 'paid',
+            'mollie_last_payment_paid': True,
+            'mollie_last_charged_date': today,
+        }
+        if 'next_invoice_date' in self.sale_order._fields:
+            order_vals['next_invoice_date'] = today
+        self.sale_order.sudo().write(order_vals)
+
+        # Create a second renewal invoice inside a mocked super()._cron_recurring_create_invoice()
+        created_second = {}
+
+        def _fake_super_cron(model_self):
+            inv2 = self.env['account.move'].create({
+                'move_type': 'out_invoice',
+                'partner_id': self.partner.id,
+                'company_id': self.company.id,
+                'invoice_line_ids': [(0, 0, {
+                    'product_id': self.product.id,
+                    'name': 'Second same-day renewal',
+                    'quantity': 1.0,
+                    'price_unit': 100.0,
+                    'account_id': self.income_account.id,
+                    'sale_line_ids': [(4, self.sale_order.order_line[:1].id)],
+                })],
+            })
+            inv2.action_post()
+            created_second['inv'] = inv2
+            return True
+
+        from odoo.addons.mollie_recurring_payments.models.sale_order import SaleOrder as MollieSaleOrder
+        mro = type(self.sale_order).__mro__
+        mollie_idx = mro.index(MollieSaleOrder)
+        parent_cls = next(
+            (cls for cls in mro[mollie_idx + 1:] if '_cron_recurring_create_invoice' in cls.__dict__),
+            mro[mollie_idx + 1],
+        )
+        with patch.object(type(self.sale_order), '_mollie_api_request') as mock_api, \
+             patch.object(parent_cls, '_cron_recurring_create_invoice', _fake_super_cron, create=True):
+            # Scope search to self.sale_order only
+            with patch.object(type(self.sale_order), '_mollie_subscription_base_domain', return_value=[('id', '=', self.sale_order.id)]):
+                self.env['sale.order']._cron_recurring_create_invoice()
+
+        mock_api.assert_not_called()
+        inv2 = created_second['inv']
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', inv2.id),
+            ('summary', '=', f'Mollie Renewal Charge Skipped (Same-Day Duplicate): {inv2.name}'),
+        ])
+        self.assertEqual(len(activities), 1, "Finance activity must be created when same-day duplicate renewal creates an uncharged invoice")
+        self.assertEqual(activities.user_id, self.finance_user)
+        self.assertTrue(
+            any('same-day duplicate guard' in str(m.body or '').lower() for m in self.sale_order.message_ids),
+            "Chatter warning must be posted on the subscription order",
+        )
+        self.assertTrue(
+            any('same-day duplicate guard' in str(m.body or '').lower() for m in inv2.message_ids),
+            "Chatter warning must be posted on the second renewal invoice",
+        )
