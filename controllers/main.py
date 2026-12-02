@@ -187,25 +187,35 @@ class MollieRecurringController(http.Controller):
         if not order.last_payment_id:
             order.sudo().write({"last_payment_id": payment_id})
 
-        # Apply the already-fetched Mollie payload as OdooBot (SUPERUSER_ID) inside a savepoint
-        # so chatter logs and accounting updates are attributed to OdooBot rather than Public User.
-        order = order.with_user(SUPERUSER_ID)
+        # Apply the already-fetched Mollie payload as OdooBot (SUPERUSER_ID) scoped to
+        # order.company_id inside a savepoint so chatter/accounting never run under Public User.
+        order = order.with_user(SUPERUSER_ID).with_company(order.company_id)
         if tx:
-            tx = tx.with_user(SUPERUSER_ID)
+            tx = tx.with_user(SUPERUSER_ID).with_company(order.company_id)
         _logger.info("Processing subscription webhook for order %s and payment %s", order.name, payment_id)
         try:
             with request.env.cr.savepoint():
                 order._mollie_sync_payment_data(payment_id, payment_data, tx=tx, headers=headers)
         except Exception as err:
             _logger.exception(
-                "❌ Subscription webhook sync failed for order %s / payment %s (status NOT updated so cron will retry): %s",
+                "❌ Subscription webhook sync failed for order %s / payment %s (returning 500 so Mollie retries): %s",
                 order.name, payment_id, err,
             )
             order.message_post(
                 body=(
                     f"⚠️ Mollie webhook processing / payment reversal failed for {payment_id}: {err}\n"
-                    f"Status was NOT updated so the refresh cron will retry automatically."
+                    f"Returned HTTP 500 so Mollie will retry automatically."
                 )
             )
+            order._mollie_schedule_finance_activity(
+                order,
+                summary=f"Mollie Sync/Reversal Failed: {payment_id}",
+                note=(
+                    f"<p>Webhook processing failed for Mollie payment <b>{payment_id}</b> "
+                    f"on subscription <b>{order.name}</b>:</p><pre>{err}</pre>"
+                    f"<p>Returned HTTP 500 so Mollie will retry. Please inspect if retries continue failing.</p>"
+                ),
+            )
+            return request.make_response("Internal error processing Mollie webhook", status=500)
 
         return "ok"

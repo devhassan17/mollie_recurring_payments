@@ -740,6 +740,36 @@ class TestMollieSubscription(TransactionCase):
             'paid',
             "Status must NOT be updated to charged_back when reversal failed, so future polls retry",
         )
+        # Finance activity must be scheduled when sync/reversal fails in background
+        fail_activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', self.sale_order.id),
+            ('summary', '=', f'Mollie Sync/Reversal Failed: {payment_id}'),
+        ])
+        self.assertEqual(len(fail_activities), 1)
+
+        # Interactive button click (single order) must surface UserError instead of swallowing silently
+        with patch.object(type(self.sale_order), '_mollie_api_request', return_value=mock_resp), \
+             patch.object(type(self.sale_order), '_mollie_reverse_or_cancel_payment', side_effect=UserError("Period locked")):
+            with self.assertRaises(UserError):
+                self.sale_order.action_refresh_last_mollie_payment_status()
+
+    def test_expired_payment_records_cancelled_transaction(self):
+        """An expired Mollie payment creates a cancelled payment.transaction linked to the invoice (Issue 9)."""
+        payment_id = 'tr_expired_001'
+        self.sale_order.last_payment_id = payment_id
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'expired',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        })
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        self.assertTrue(tx, "Expired payment must still leave a cancelled payment.transaction audit record")
+        self.assertEqual(tx.state, 'cancel')
+        self.assertIn(self.invoice, tx.invoice_ids)
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'expired')
+        self.assertFalse(self.sale_order.mollie_last_payment_paid)
 
     # -------------------------------------------------------------------------
     # Test 8: Cron 105 domains (no endless 5-min polling; 60-day daily chargeback window)

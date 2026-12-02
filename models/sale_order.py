@@ -1322,6 +1322,25 @@ class SaleOrder(models.Model):
         if tx and tx.payment_id:
             payments |= tx.payment_id.sudo()
 
+        # Ensure a cancelled payment.transaction audit record exists even if the payment went
+        # directly to expired/failed/canceled without passing through pending first (Issue 9).
+        # Skip for legacy payments (when an account.payment already exists without a renewal tx).
+        if not tx and not payments and payment_id:
+            try:
+                inv_for_tx = invoice or self._mollie_find_renewal_invoice(payment_id, allow_paid=False)
+                if inv_for_tx and inv_for_tx.state == "draft":
+                    inv_for_tx.sudo().action_post()
+                tx = self._mollie_find_or_create_transaction(
+                    payment_id,
+                    amount_value or self.mollie_last_payment_amount or self.amount_total,
+                    invoice=inv_for_tx,
+                )
+            except Exception as tx_err:
+                _logger.warning(
+                    "⚠️ Could not create audit payment.transaction for failed/expired Mollie payment %s: %s",
+                    payment_id, tx_err,
+                )
+
         reversed_descriptions = []
         legacy_skipped_payments = self.env["account.payment"]
         affected_invoices = self.env["account.move"]
@@ -1687,7 +1706,9 @@ class SaleOrder(models.Model):
                 "❌ Failed to sync Mollie payment %s for order %s (status NOT updated so it will retry): %s",
                 payment_id, self.name, err,
             )
-            # Log failure in chatter outside the rolled-back savepoint so Finance/Ops sees it
+            if raise_on_error:
+                raise
+            # Log failure in chatter & schedule a Finance activity outside the rolled-back savepoint
             err_marker = f"Mollie payment {payment_id}"
             recent_msgs = self.message_ids[:3]
             already_logged = any(
@@ -1701,19 +1722,42 @@ class SaleOrder(models.Model):
                         f"Status was NOT updated so the next cron run will retry automatically."
                     )
                 )
-            if raise_on_error:
-                raise
+            self._mollie_schedule_finance_activity(
+                self,
+                summary=f"Mollie Sync/Reversal Failed: {payment_id}",
+                note=(
+                    f"<p>Failed to process/reverse Mollie payment <b>{payment_id}</b> "
+                    f"for subscription <b>{self.name}</b>:</p><pre>{err}</pre>"
+                    f"<p>Status was NOT updated so cron will retry automatically. Please inspect.</p>"
+                ),
+            )
             return False
 
     # -------------------------------------------------------------------------
     # Manual + Cron Refresh Entry Points
     # -------------------------------------------------------------------------
     def action_refresh_last_mollie_payment_status(self):
-        """Refresh the last Mollie payment status for each order in self."""
+        """
+        Refresh the last Mollie payment status for each order in self.
+        When triggered interactively on a single order (e.g. 'Refresh Mollie Status' button),
+        surface errors to the user instead of swallowing them silently.
+        """
+        is_interactive_single = (len(self) == 1 and not self.env.context.get("mollie_cron_run"))
         for order in self:
             if not order.last_payment_id:
                 continue
-            order._mollie_fetch_and_sync_payment(order.last_payment_id)
+            try:
+                order._mollie_fetch_and_sync_payment(
+                    order.last_payment_id,
+                    raise_on_error=is_interactive_single,
+                )
+            except UserError:
+                raise
+            except Exception as err:
+                raise UserError(_(
+                    "Failed to refresh/sync Mollie payment %s for %s: %s",
+                    order.last_payment_id, order.name, err,
+                )) from err
 
     @api.model
     def cron_refresh_mollie_last_payment_status(self):

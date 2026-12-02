@@ -199,12 +199,20 @@ class ResPartner(models.Model):
                 continue
 
             if resp is None or resp.status_code != 200:
-                _logger.error(
-                    "Failed to fetch mandates for partner %s (%s): %s",
-                    partner.name,
-                    resp.status_code if resp is not None else "N/A",
-                    resp.text if resp is not None else "No response",
-                )
+                status_code = resp.status_code if resp is not None else "N/A"
+                if status_code == 404:
+                    # Common on staging when test_ key encounters prod cst_ IDs — NEVER wipe existing fields!
+                    _logger.info(
+                        "ℹ️ Mollie customer %s not found (404) for partner %s — keeping existing mandate fields untouched.",
+                        partner.mollie_customer_id, partner.name,
+                    )
+                else:
+                    _logger.error(
+                        "Failed to fetch mandates for partner %s (%s): %s",
+                        partner.name,
+                        status_code,
+                        resp.text if resp is not None else "No response",
+                    )
                 continue
 
             mandates = (resp.json().get("_embedded") or {}).get("mandates") or []
