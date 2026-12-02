@@ -1000,7 +1000,9 @@ class SaleOrder(models.Model):
         # Idempotency check 1: payment already created on the transaction and still active
         if tx and tx.payment_id and not tx.payment_id.mollie_reversal_move_id:
             pay = tx.payment_id
-            if pay.state != "cancel" and (not pay.move_id or pay.move_id.state == "posted"):
+            if pay.state not in ("cancel", "canceled") and (
+                not pay.move_id or (pay.move_id.exists() and pay.move_id.state == "posted")
+            ):
                 tx.sudo().write({
                     "mollie_paid_at": paid_at or tx.mollie_paid_at or now,
                     "mollie_last_checked_at": now,
@@ -1013,8 +1015,8 @@ class SaleOrder(models.Model):
             ("mollie_payment_id", "=", payment_id),
             ("mollie_reversal_move_id", "=", False),
         ], limit=1)
-        if existing_payment and existing_payment.state != "cancel" and (
-            not existing_payment.move_id or existing_payment.move_id.state == "posted"
+        if existing_payment and existing_payment.state not in ("cancel", "canceled") and (
+            not existing_payment.move_id or (existing_payment.move_id.exists() and existing_payment.move_id.state == "posted")
         ):
             _logger.info("⏭️ Mollie payment %s already posted in Odoo (%s).", payment_id, existing_payment.name)
             if tx:
@@ -1181,7 +1183,9 @@ class SaleOrder(models.Model):
         self.ensure_one()
         payment = payment.sudo()
 
-        if payment.state == "cancel" or (payment.move_id and payment.move_id.state == "cancel"):
+        if payment.state in ("cancel", "canceled") or (
+            payment.move_id and payment.move_id.exists() and payment.move_id.state == "cancel"
+        ):
             _logger.info("ℹ️ Payment %s is already cancelled — skipping reversal.", payment.name)
             return ("already_cancelled", False)
 
@@ -1195,22 +1199,27 @@ class SaleOrder(models.Model):
         move = payment.move_id
 
         # Step 1: Unreconcile receivable lines so the invoice is detached immediately
-        if move:
+        if move and move.exists():
             recv_lines = move.line_ids.filtered(
                 lambda l: l.account_id.account_type == "asset_receivable" and l.reconciled
             )
             if recv_lines:
                 recv_lines.sudo().remove_move_reconcile()
 
-        # Step 2: Attempt direct action_draft() + action_cancel() if no other lines (e.g. bank statement) are reconciled
-        other_reconciled = move.line_ids.filtered("reconciled") if move else self.env["account.move.line"]
+        # Step 2: Attempt direct action_draft() + action_cancel() if no other lines (e.g. bank statement) are reconciled.
+        # NOTE (Odoo 18): account.payment.action_draft() unlinks payment.move_id, and
+        # account.payment.action_cancel() sets payment.state = 'canceled' (one 'l', with move_id = False).
+        other_reconciled = move.line_ids.filtered("reconciled") if (move and move.exists()) else self.env["account.move.line"]
         if not other_reconciled:
             try:
                 with self.env.cr.savepoint():
                     if payment.state != "draft":
                         payment.action_draft()
                     payment.action_cancel()
-                if payment.state == "cancel" or (payment.move_id and payment.move_id.state == "cancel"):
+                payment.invalidate_recordset(["state", "move_id"])
+                if payment.state in ("cancel", "canceled") or (
+                    payment.move_id and payment.move_id.exists() and payment.move_id.state == "cancel"
+                ):
                     _logger.info(
                         "🔄 Payment %s cancelled for Mollie payment %s (status=%s).",
                         payment.name, payment_id, status,
@@ -1222,8 +1231,10 @@ class SaleOrder(models.Model):
                     payment.name, cancel_err,
                 )
 
-        # Step 3: Fallback to reversal journal entry (locked period, inalterable journal, or settled liquidity line)
-        if not move or move.state != "posted":
+        # Step 3: Fallback to reversal journal entry (locked period, inalterable journal, or settled liquidity line).
+        # Re-read payment.move_id cleanly so we never dereference a move deleted by action_draft().
+        move = payment.move_id
+        if not move or not move.exists() or move.state != "posted":
             raise UserError(_(
                 "Cannot cancel or reverse payment %s (state=%s) for Mollie payment %s.",
                 payment.name, payment.state, payment_id,
@@ -1328,7 +1339,10 @@ class SaleOrder(models.Model):
                 affected_invoices |= reconciled_inv
 
             if not self._mollie_is_payment_auto_reversible(pay, tx=tx):
-                if pay.state != "cancel" and (not pay.move_id or pay.move_id.state != "cancel") and not pay.mollie_reversal_move_id:
+                is_cancelled = pay.state in ("cancel", "canceled") or (
+                    pay.move_id and pay.move_id.exists() and pay.move_id.state == "cancel"
+                )
+                if not is_cancelled and not pay.mollie_reversal_move_id:
                     legacy_skipped_payments |= pay
                     _logger.warning(
                         "⚠️ Skipping automatic reversal of legacy payment %s (journal=%s, method=%s) "
@@ -1391,8 +1405,11 @@ class SaleOrder(models.Model):
                 self.sudo().write({"subscription_state": "4_paused"})
                 auto_paused = True
 
-        # Step 5: Chatter logging + Finance mail.activity for legacy payments
-        if reversed_descriptions or legacy_skipped_payments or old_status != status or auto_paused:
+        # Step 5: Chatter logging + Finance mail.activity for legacy payments.
+        # Avoid re-posting duplicate chatter notes when a webhook is replayed after the same
+        # failure status was already recorded (including legacy payments which stay unreversed).
+        should_notify = bool(reversed_descriptions or old_status != status or auto_paused)
+        if should_notify:
             inv_list = ", ".join(affected_invoices.mapped("name")) if affected_invoices else "N/A"
             lines = [f"🔴 Mollie payment {payment_id} status is '{status}'."]
             if reversed_descriptions:
@@ -1497,11 +1514,17 @@ class SaleOrder(models.Model):
 
         if cb_type == "partial":
             prev_cb_amount = (
-                tx.mollie_charged_back_amount if tx else self.mollie_charged_back_amount
+                tx.mollie_charged_back_amount
+                if (tx and tx.mollie_chargeback_status == "partial")
+                else self.mollie_charged_back_amount
             ) or 0.0
             precision = (self.currency_id.rounding if self.currency_id else 0.01) or 0.01
+            already_flagged = (
+                (tx and tx.mollie_chargeback_status == "partial")
+                or self.mollie_partial_chargeback
+            )
             is_new_partial = (
-                not self.mollie_partial_chargeback
+                not already_flagged
                 or float_compare(charged_back_amount, prev_cb_amount, precision_rounding=precision) != 0
             )
 

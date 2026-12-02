@@ -457,8 +457,8 @@ class TestMollieSubscription(TransactionCase):
 
         # Payment must be cancelled or reversed, and invoice must be reopened
         self.assertTrue(
-            payment.state == 'cancel' or bool(payment.mollie_reversal_move_id),
-            "Payment must be cancelled or have a reversal journal entry after full chargeback",
+            payment.state in ('cancel', 'canceled') or bool(payment.mollie_reversal_move_id),
+            f"Payment must be cancelled or have a reversal journal entry after full chargeback (state={payment.state})",
         )
         self.assertEqual(self.invoice.payment_state, 'not_paid')
         self.assertAlmostEqual(self.invoice.amount_residual, 100.0, places=2)
@@ -503,8 +503,14 @@ class TestMollieSubscription(TransactionCase):
             'amountChargedBack': {'currency': self.currency.name, 'value': '25.00'},
         }
         self.sale_order._mollie_sync_payment_data(payment_id, partial_payload)
-        # Replay to verify no duplicate activity is created
+        msg_count_after_first = len(self.sale_order.message_ids)
+        # Replay to verify no duplicate activity or duplicate chatter warning is created
         self.sale_order._mollie_sync_payment_data(payment_id, partial_payload)
+        self.assertEqual(
+            len(self.sale_order.message_ids),
+            msg_count_after_first,
+            "Replaying the same partial chargeback must not post duplicate chatter warnings",
+        )
 
         tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
         self.invoice.invalidate_recordset(['payment_state'])
@@ -569,11 +575,17 @@ class TestMollieSubscription(TransactionCase):
             'amountChargedBack': {'currency': self.currency.name, 'value': '100.00'},
         }
         self.sale_order._mollie_sync_payment_data(payment_id, cb_payload)
-        # Replay to verify idempotency of Finance activity
+        msg_count_after_first = len(self.sale_order.message_ids)
+        # Replay to verify idempotency of Finance activity AND no duplicate chatter warnings
         self.sale_order._mollie_sync_payment_data(payment_id, cb_payload)
+        self.assertEqual(
+            len(self.sale_order.message_ids),
+            msg_count_after_first,
+            "Replaying a legacy chargeback must not post duplicate chatter warnings",
+        )
 
         legacy_payment.invalidate_recordset()
-        self.assertNotEqual(legacy_payment.state, 'cancel', "Legacy Rabobank payment must NOT be auto-cancelled")
+        self.assertNotIn(legacy_payment.state, ('cancel', 'canceled'), "Legacy Rabobank payment must NOT be auto-cancelled")
         self.assertFalse(legacy_payment.mollie_reversal_move_id, "Legacy Rabobank payment must NOT be auto-reversed")
 
         # Order status fields ARE updated

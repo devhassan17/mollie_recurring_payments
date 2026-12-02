@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-from odoo import http
+from odoo import SUPERUSER_ID, http
 from odoo.http import request
 import requests
 import logging
@@ -187,8 +187,11 @@ class MollieRecurringController(http.Controller):
         if not order.last_payment_id:
             order.sudo().write({"last_payment_id": payment_id})
 
-        # Apply the already-fetched Mollie payload inside a savepoint (avoids duplicate GET request
-        # and properly handles historical renewal chargebacks where payment_id != order.last_payment_id).
+        # Apply the already-fetched Mollie payload as OdooBot (SUPERUSER_ID) inside a savepoint
+        # so chatter logs and accounting updates are attributed to OdooBot rather than Public User.
+        order = order.with_user(SUPERUSER_ID)
+        if tx:
+            tx = tx.with_user(SUPERUSER_ID)
         _logger.info("Processing subscription webhook for order %s and payment %s", order.name, payment_id)
         try:
             with request.env.cr.savepoint():

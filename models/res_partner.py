@@ -43,13 +43,35 @@ class ResPartner(models.Model):
             return self.env.company.id
 
     def _mollie_get_safe_partner_api_key(self, company_id=None):
-        """Resolve the company-scoped Mollie API key, enforcing the non-production test_ key safety guard."""
+        """
+        Resolve the company-scoped Mollie API key, enforcing the non-production test_ key safety guard.
+        If mollie_recurring_company_id is not explicitly configured and the default company has no
+        active Mollie provider with a key, falls back to any active Mollie provider (still enforcing
+        the test_ key safety guard).
+        """
+        Provider = self.env['payment.provider'].sudo()
         target_company_id = company_id or self._mollie_get_partner_company_id()
-        providers = self.env['payment.provider'].sudo().search([
+        providers = Provider.search([
             ('code', '=', 'mollie'),
             ('company_id', '=', target_company_id),
         ])
         mollie_provider = providers.filtered(lambda p: p.state != 'disabled')[:1] or providers[:1]
+
+        # If mollie_recurring_company_id was not explicitly configured and no usable provider was
+        # found on the fallback company (e.g. OdooBot default company differs), check active Mollie providers.
+        explicit_company = self.env['ir.config_parameter'].sudo().get_param(
+            'mollie_recurring_payments.mollie_recurring_company_id'
+        )
+        if (not explicit_company and not company_id) and (
+            not mollie_provider or mollie_provider.state == 'disabled' or not getattr(mollie_provider, 'mollie_api_key', False)
+        ):
+            active_providers = Provider.search([
+                ('code', '=', 'mollie'),
+                ('state', '!=', 'disabled'),
+            ])
+            if active_providers:
+                mollie_provider = active_providers[:1]
+
         return self.env['sale.order'].sudo()._mollie_get_safe_api_key(
             mollie_provider, for_charge=False
         )
