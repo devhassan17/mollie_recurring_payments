@@ -38,42 +38,50 @@ class TestMollieSubscription(TransactionCase):
             'mollie_mandate_status': 'valid',
         })
 
-        # 3. Accounts (Income, Rabobank bank, Mollie bank + outstanding account)
-        self.income_account = self.env['account.account'].search([
-            ('account_type', 'in', ('income', 'income_other')),
-            ('company_id', '=', self.company.id),
-        ], limit=1)
+        # 3. Accounts (Odoo 18 uses company_ids M2M on account.account, not company_id)
+        Account = self.env['account.account']
+        if 'company_ids' in Account._fields:
+            acc_company_domain = [('company_ids', 'in', [self.company.id])]
+            acc_company_vals = {'company_ids': [(6, 0, [self.company.id])]}
+        else:
+            acc_company_domain = [('company_id', '=', self.company.id)]
+            acc_company_vals = {'company_id': self.company.id}
+
+        self.income_account = Account.search(
+            [('account_type', 'in', ('income', 'income_other'))] + acc_company_domain,
+            limit=1,
+        )
         if not self.income_account:
-            self.income_account = self.env['account.account'].create({
+            self.income_account = Account.create({
                 'name': 'Test Product Sales',
-                'code': 'INC_TEST',
+                'code': 'INCTST99',
                 'account_type': 'income',
-                'company_id': self.company.id,
+                **acc_company_vals,
             })
 
-        bank_account = self.env['account.account'].search([
-            ('account_type', 'in', ('asset_cash', 'asset_current')),
-            ('company_id', '=', self.company.id),
-        ], limit=1)
+        bank_account = Account.search(
+            [('account_type', 'in', ('asset_cash', 'asset_current'))] + acc_company_domain,
+            limit=1,
+        )
         if not bank_account:
-            bank_account = self.env['account.account'].create({
+            bank_account = Account.create({
                 'name': 'Test Bank Account',
-                'code': 'BNK_TEST',
+                'code': 'BNKTST99',
                 'account_type': 'asset_cash',
-                'company_id': self.company.id,
+                **acc_company_vals,
             })
 
-        self.mollie_outstanding_account = self.env['account.account'].search([
-            ('code', '=', '103001'),
-            ('company_id', '=', self.company.id),
-        ], limit=1)
+        self.mollie_outstanding_account = Account.search(
+            [('code', '=', '103001')] + acc_company_domain,
+            limit=1,
+        )
         if not self.mollie_outstanding_account:
-            self.mollie_outstanding_account = self.env['account.account'].create({
+            self.mollie_outstanding_account = Account.create({
                 'name': 'Mollie Outstanding Receipts',
                 'code': '103001',
                 'account_type': 'asset_current',
                 'reconcile': True,
-                'company_id': self.company.id,
+                **acc_company_vals,
             })
 
         # 4. First bank journal (simulates Rabobank id 13 — MUST NOT be used for Mollie)
@@ -85,7 +93,7 @@ class TestMollieSubscription(TransactionCase):
             self.rabo_journal = self.env['account.journal'].create({
                 'name': 'Rabobank Test',
                 'type': 'bank',
-                'code': 'RABO',
+                'code': 'TRABO',
                 'sequence': 1,
                 'company_id': self.company.id,
                 'default_account_id': bank_account.id,
@@ -93,11 +101,18 @@ class TestMollieSubscription(TransactionCase):
         elif not self.rabo_journal.default_account_id:
             self.rabo_journal.default_account_id = bank_account.id
 
-        # 5. Dedicated Mollie Payments journal (simulates Journal 17 with TWO inbound lines at same sequence)
+        # 5. Dedicated Mollie Payments journal with a unique code (never collides with existing MOLLI journal)
+        journal_code = 'TMOL'
+        idx = 1
+        while self.env['account.journal'].search_count([
+            ('code', '=', journal_code), ('company_id', '=', self.company.id)
+        ]):
+            idx += 1
+            journal_code = f'TM{idx}'
         self.mollie_journal = self.env['account.journal'].create({
-            'name': 'Mollie Payments',
+            'name': 'Mollie Payments Test',
             'type': 'bank',
-            'code': 'MOLLI',
+            'code': journal_code,
             'sequence': 50,
             'company_id': self.company.id,
             'default_account_id': bank_account.id,
@@ -179,26 +194,32 @@ class TestMollieSubscription(TransactionCase):
             if pm:
                 self.mollie_provider.payment_method_ids = [(4, pm.id)]
 
-        # Ensure auto-pause defaults to False in tests
-        self.env['ir.config_parameter'].sudo().set_param(
-            'mollie_recurring_payments.auto_pause_on_failure', 'False'
-        )
+        # Ensure deterministic config parameters and isolate from DB-level sale.order automations
+        ICP = self.env['ir.config_parameter'].sudo()
+        ICP.set_param('mollie_recurring_payments.auto_pause_on_failure', 'False')
+        ICP.set_param('mollie_recurring_payments.require_test_key', 'False')
+        ICP.set_param('mollie_recurring_payments.mollie_recurring_company_id', str(self.company.id))
+        if 'base.automation' in self.env:
+            self.env['base.automation'].sudo().search([
+                ('model_id.model', '=', 'sale.order'),
+                ('active', '=', True),
+            ]).write({'active': False})
 
         # 7. Subscription Plan
         self.plan = False
         if 'sale.subscription.plan' in self.env:
-            self.plan = self.env['sale.subscription.plan'].search([
-                ('company_id', 'in', (False, self.company.id))
-            ], limit=1)
+            Plan = self.env['sale.subscription.plan']
+            plan_domain = [('company_id', 'in', (False, self.company.id))] if 'company_id' in Plan._fields else []
+            self.plan = Plan.search(plan_domain, limit=1)
             if not self.plan:
                 plan_vals = {
                     'name': 'Monthly Test Plan',
                     'billing_period_value': 1,
                     'billing_period_unit': 'month',
                 }
-                if 'company_id' in self.env['sale.subscription.plan']._fields:
+                if 'company_id' in Plan._fields:
                     plan_vals['company_id'] = self.company.id
-                self.plan = self.env['sale.subscription.plan'].create(plan_vals)
+                self.plan = Plan.create(plan_vals)
 
         # 8. Recurring Product
         product_vals = {
