@@ -19,8 +19,22 @@ class ResPartner(models.Model):
                 _logger.warning("Partner %s has no Mollie customer ID", partner.name)
                 continue
 
-            mollie_provider = self.env['payment.provider'].search([('code', '=', 'mollie')], limit=1)
-            api_key = mollie_provider.mollie_api_key
+            company_id = partner.company_id.id
+            if not company_id:
+                param = self.env['ir.config_parameter'].sudo().get_param(
+                    'mollie_recurring_payments.mollie_recurring_company_id'
+                )
+                try:
+                    company_id = int(param) if param else self.env.company.id
+                except (ValueError, TypeError):
+                    company_id = self.env.company.id
+
+            providers = self.env['payment.provider'].sudo().search([
+                ('code', '=', 'mollie'),
+                ('company_id', '=', company_id),
+            ])
+            mollie_provider = providers.filtered(lambda p: p.state != 'disabled')[:1] or providers[:1]
+            api_key = mollie_provider.mollie_api_key if mollie_provider else False
             
             if not api_key:
                 _logger.error("Missing Mollie API key.")

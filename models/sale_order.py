@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-from odoo import models, api, fields
+from odoo import Command, _, api, fields, models
+from odoo.exceptions import UserError
+from odoo.tools.float_utils import float_compare
 import requests
 import logging
 import time
@@ -7,6 +9,27 @@ import datetime
 from dateutil import parser as date_parser
 
 _logger = logging.getLogger(__name__)
+
+MOLLIE_TERMINAL_FAILURE_STATUSES = ("failed", "canceled", "expired", "charged_back")
+MOLLIE_PENDING_STATUSES = ("open", "pending", "authorized")
+MOLLIE_CHARGEBACK_WINDOW_DAYS = 60
+MOLLIE_PAID_RECHECK_HOURS = 24
+
+# Map Mollie API payment method codes to Odoo payment.method codes (in preference order)
+MOLLIE_METHOD_CODE_MAP = {
+    "directdebit": ("sepa_direct_debit", "directdebit"),
+    "creditcard": ("card", "creditcard"),
+    "ideal": ("ideal",),
+    "bancontact": ("bancontact",),
+    "paypal": ("paypal",),
+    "applepay": ("apple_pay", "applepay"),
+    "banktransfer": ("wire_transfer", "banktransfer"),
+    "sofort": ("sofort",),
+    "eps": ("eps",),
+    "giropay": ("giropay",),
+    "kbc": ("kbc",),
+    "belfius": ("belfius",),
+}
 
 
 class SaleOrder(models.Model):
@@ -82,12 +105,25 @@ class SaleOrder(models.Model):
         string="Last Charged Renewal Date",
         readonly=True,
         index=True,
-        help="The specific renewal date (next_invoice_date) that was last successfully submitted to Mollie."
+        help="The specific renewal date (next_invoice_date) that was last successfully submitted to Mollie.",
     )
 
+    mollie_partial_chargeback = fields.Boolean(
+        string="Partial Chargeback Flag",
+        readonly=True,
+        copy=False,
+        index=True,
+        help="Flagged when Mollie reports a partial chargeback on a renewal payment requiring Finance review.",
+    )
+    mollie_charged_back_amount = fields.Monetary(
+        string="Charged Back Amount",
+        currency_field="currency_id",
+        readonly=True,
+        copy=False,
+    )
 
     # -------------------------------------------------------------------------
-    # Helpers
+    # Configuration & Provider Helpers
     # -------------------------------------------------------------------------
     def _is_subscription_order(self):
         """Check if this sale order includes subscription products."""
@@ -141,11 +177,13 @@ class SaleOrder(models.Model):
             if self._safe_text_contains_blocked_status(stage_text):
                 return True
 
-        # 🛑 End Date Protection: Stop if the subscription has already reached its end date
         today = fields.Date.today()
         for field_name in ["end_date", "date_end"]:
             if field_name in self._fields and self[field_name] and self[field_name] <= today:
-                _logger.info("⏭️ Subscription %s is blocked because its end date (%s) has passed or is today.", self.name, self[field_name])
+                _logger.info(
+                    "⏭️ Subscription %s is blocked because its end date (%s) has passed or is today.",
+                    self.name, self[field_name],
+                )
                 return True
 
         return False
@@ -160,6 +198,63 @@ class SaleOrder(models.Model):
         except (ValueError, TypeError):
             return None
 
+    def _is_mollie_auto_pause_enabled(self):
+        """Return True when the config flag 'Pause subscription on Mollie payment failure' is enabled."""
+        param = self.env['ir.config_parameter'].sudo().get_param(
+            'mollie_recurring_payments.auto_pause_on_failure', 'False'
+        )
+        return str(param).strip().lower() in ('1', 'true', 'yes')
+
+    def _get_mollie_webhook_url(self):
+        """Build the public subscription webhook URL from web.base.url, or False if local/unset."""
+        base_url = (
+            self.env['ir.config_parameter'].sudo().get_param('web.base.url') or ''
+        ).strip().rstrip('/')
+        if not base_url or not base_url.startswith(('http://', 'https://')):
+            return False
+        lower_url = base_url.lower()
+        if '://localhost' in lower_url or '://127.0.0.1' in lower_url:
+            return False
+        return f"{base_url}/mollie/subscription/webhook"
+
+    def _get_mollie_provider(self, company=None):
+        """Resolve the Mollie payment.provider strictly scoped to the given company."""
+        if company is None:
+            company = self.company_id if len(self) == 1 and self.company_id else self.env.company
+        providers = self.env["payment.provider"].sudo().search([
+            ("code", "=", "mollie"),
+            ("company_id", "=", company.id),
+        ])
+        return providers.filtered(lambda p: p.state != "disabled")[:1] or providers[:1]
+
+    def _get_mollie_payment_method(self, provider, mollie_method_code=None):
+        """
+        Resolve an Odoo payment.method record suitable for creating a payment.transaction
+        for the Mollie provider. Never hardcodes database IDs.
+        """
+        PaymentMethod = self.env["payment.method"].sudo()
+        provider_methods = provider.payment_method_ids
+        candidate_codes = MOLLIE_METHOD_CODE_MAP.get((mollie_method_code or "").lower(), ())
+        if mollie_method_code and mollie_method_code.lower() not in candidate_codes:
+            candidate_codes = tuple(candidate_codes) + (mollie_method_code.lower(),)
+
+        if candidate_codes:
+            for code in candidate_codes:
+                matched = provider_methods.filtered(lambda m, c=code: m.code == c)[:1]
+                if matched:
+                    return matched
+            matched = PaymentMethod.search([("code", "in", list(candidate_codes)), ("active", "in", [True, False])], limit=1)
+            if matched:
+                return matched
+
+        method = provider_methods.filtered("active")[:1] or provider_methods[:1]
+        if method:
+            return method
+        return PaymentMethod.search([("active", "in", [True, False])], limit=1)
+
+    # -------------------------------------------------------------------------
+    # Domains
+    # -------------------------------------------------------------------------
     def _mollie_subscription_base_domain(self, today=None):
         today = today or fields.Date.today()
         domain = [
@@ -176,7 +271,7 @@ class SaleOrder(models.Model):
 
         exclude_states = [
             "churn", "churned", "closed", "cancelled", "canceled", "done", "paused", "pause",
-            "renewed", "2_renewal", "4_renewed", "renewal", "draft", "1_draft"
+            "4_paused", "6_churn", "renewed", "2_renewal", "4_renewed", "renewal", "draft", "1_draft",
         ]
 
         if "subscription_state" in self._fields:
@@ -198,7 +293,6 @@ class SaleOrder(models.Model):
         if "is_closed" in self._fields:
             domain += [("is_closed", "=", False)]
 
-        # 🛑 Domain level end-date check: Ensure we don't pick up subscriptions past or on their end date
         for field_name in ["end_date", "date_end"]:
             if field_name in self._fields:
                 domain += ["|", (field_name, "=", False), (field_name, ">", today)]
@@ -206,54 +300,95 @@ class SaleOrder(models.Model):
         return domain
 
     def _mollie_subscription_status_refresh_domain(self):
+        """
+        Domain for fast (every 5 min) polling of non-terminal Mollie renewal payments
+        (open / pending / authorized / empty status, plus paid orders missing amount).
+        Recently paid orders are NOT polled every 5 minutes — they are checked at most once
+        per 24h for up to 60 days in _mollie_paid_chargeback_check_domains().
+        """
         domain = [
             ("last_payment_id", "!=", False),
             ("state", "in", ["sale", "done"]),
-            # Poll if status is not terminal (pending/authorized/etc)
-            # OR if it's paid but amount is missing
-            # OR if it was checked very recently (allows users to see the "checked at" update for 24h)
             "|",
-                ("mollie_last_payment_status", "not in", ["paid", "failed", "canceled", "expired"]),
+                ("mollie_last_payment_status", "=", False),
                 "|",
-                    "&", ("mollie_last_payment_status", "=", "paid"), ("mollie_last_payment_amount", "=", 0.0),
-                    ("mollie_last_payment_checked_at", ">", fields.Datetime.now() - datetime.timedelta(days=1)),
+                    ("mollie_last_payment_status", "not in", ["paid", "failed", "canceled", "expired", "charged_back"]),
+                    "&",
+                        ("mollie_last_payment_status", "=", "paid"),
+                        ("mollie_last_payment_amount", "=", 0.0),
         ]
 
         mollie_company_id = self._get_mollie_recurring_company_id()
         if mollie_company_id:
             domain = [("company_id", "=", mollie_company_id)] + domain
 
-        exclude_states = [
-            "churn", "churned", "closed", "cancelled", "canceled", "done", "paused", "pause",
-            "renewed", "2_renewal", "4_renewed", "renewal", "draft", "1_draft"
-        ]
-
-        if "subscription_state" in self._fields:
-            domain += [("subscription_state", "not in", exclude_states)]
-        if "subscription_status" in self._fields:
-            domain += [("subscription_status", "not in", exclude_states)]
-        if "stage_category" in self._fields:
-            domain += [("stage_category", "not in", exclude_states)]
-        if "is_subscription" in self._fields:
-            domain += [("is_subscription", "=", True)]
-        if "is_paused" in self._fields:
-            domain += [("is_paused", "=", False)]
-        if "paused" in self._fields:
-            domain += [("paused", "=", False)]
-        if "subscription_paused" in self._fields:
-            domain += [("subscription_paused", "=", False)]
-        if "to_close" in self._fields:
-            domain += [("to_close", "=", False)]
-        if "is_closed" in self._fields:
-            domain += [("is_closed", "=", False)]
-
         return domain
 
+    def _mollie_paid_tx_chargeback_domain(self, now=None):
+        """
+        Domain for payment.transaction records paid within the last 60 days that have not
+        been checked in the last 24 hours, so SEPA/card chargebacks are caught even if a
+        webhook was missed or a newer renewal has already updated sale.order.last_payment_id.
+        """
+        now = now or fields.Datetime.now()
+        window_start = now - datetime.timedelta(days=MOLLIE_CHARGEBACK_WINDOW_DAYS)
+        recheck_cutoff = now - datetime.timedelta(hours=MOLLIE_PAID_RECHECK_HOURS)
+
+        domain = [
+            ("provider_id.code", "=", "mollie"),
+            ("mollie_subscription_order_id", "!=", False),
+            ("provider_reference", "!=", False),
+            ("state", "=", "done"),
+            ("mollie_chargeback_status", "!=", "full"),
+            "|",
+                ("mollie_paid_at", ">=", window_start),
+                "&", ("mollie_paid_at", "=", False), ("create_date", ">=", window_start),
+            "|",
+                ("mollie_last_checked_at", "=", False),
+                ("mollie_last_checked_at", "<=", recheck_cutoff),
+        ]
+        mollie_company_id = self._get_mollie_recurring_company_id()
+        if mollie_company_id:
+            domain = [("company_id", "=", mollie_company_id)] + domain
+        return domain
+
+    def _mollie_legacy_paid_order_chargeback_domain(self, now=None):
+        """
+        Fallback domain for paid subscription orders within the last 60 days (including
+        renewals created before payment.transaction tracking was introduced) that have not
+        been checked in the last 24 hours.
+        """
+        now = now or fields.Datetime.now()
+        window_start_dt = now - datetime.timedelta(days=MOLLIE_CHARGEBACK_WINDOW_DAYS)
+        window_start_date = fields.Date.today() - datetime.timedelta(days=MOLLIE_CHARGEBACK_WINDOW_DAYS)
+        recheck_cutoff = now - datetime.timedelta(hours=MOLLIE_PAID_RECHECK_HOURS)
+
+        domain = [
+            ("last_payment_id", "!=", False),
+            ("state", "in", ["sale", "done"]),
+            ("mollie_last_payment_status", "=", "paid"),
+            "|",
+                ("mollie_last_payment_paid_at", ">=", window_start_dt),
+                "&",
+                    ("mollie_last_payment_paid_at", "=", False),
+                    ("mollie_last_charged_date", ">=", window_start_date),
+            "|",
+                ("mollie_last_payment_checked_at", "=", False),
+                ("mollie_last_payment_checked_at", "<=", recheck_cutoff),
+        ]
+        mollie_company_id = self._get_mollie_recurring_company_id()
+        if mollie_company_id:
+            domain = [("company_id", "=", mollie_company_id)] + domain
+        return domain
+
+    # -------------------------------------------------------------------------
+    # HTTP Helper
+    # -------------------------------------------------------------------------
     def _mollie_api_request(self, method, url, headers=None, json=None, timeout=15, max_retries=3, idempotency_key=None):
         """
         Wrapper for Mollie API calls with 429 retry handling and Idempotency support.
         """
-        headers = headers or {}
+        headers = dict(headers or {})
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
 
@@ -309,11 +444,10 @@ class SaleOrder(models.Model):
             if not order._is_subscription_order():
                 continue
 
-            mollie_provider = self.env["payment.provider"].search([("code", "=", "mollie"), ("company_id", "=", order.company_id.id)], limit=1)
+            mollie_provider = order._get_mollie_provider(company=order.company_id)
             if not mollie_provider or not mollie_provider.mollie_api_key:
                 continue
 
-            # Fetch mandate in background/delay if needed, but here we do it directly
             order.partner_id.action_fetch_mollie_mandate()
         return res
 
@@ -324,7 +458,12 @@ class SaleOrder(models.Model):
     def _cron_recurring_create_invoice(self):
         """
         Overridden to inject Mollie recurring payment processing.
-        Standard Odoo Subscriptions logic is called AFTER successful Mollie charge.
+        Standard sale_subscription logic generates the renewal invoices, and we create a
+        Mollie payment.transaction per renewal:
+        - If Mollie already reports 'paid' (e.g. card / instant), post & reconcile via standard
+          payment.transaction -> account.payment (PMOLLI/... on Mollie journal & method line).
+        - If Mollie reports 'pending' / 'open' / 'authorized' (e.g. SEPA Direct Debit), keep
+          the payment.transaction pending and leave the invoice open until Mollie confirms 'paid'.
         """
         today = fields.Date.today()
         orders = self.search(self._mollie_subscription_base_domain(today=today))
@@ -335,20 +474,25 @@ class SaleOrder(models.Model):
 
         _logger.info("💳 Processing %d Mollie subscription(s) due for payment", len(orders))
 
+        webhook_url = self._get_mollie_webhook_url()
         charged_orders = self.env["sale.order"]
+        charged_payloads = {}
+
         for order in orders:
             if order._is_subscription_charge_blocked():
                 _logger.info("⏭️ Skipped Mollie charge for %s because subscription is blocked.", order.name)
                 continue
 
-            # 🛑 STRICT DUPLICATION CHECK: skip if already charged for this specific next_invoice_date (today)
+            # Strict duplication check: skip if already charged for this renewal date unless previously failed
             if order.mollie_last_charged_date == today:
-                # If we already charged today and it's not a failure, be cautious
-                if order.mollie_last_payment_status not in ('failed', 'canceled', 'expired'):
-                    _logger.warning("⏭️ Order %s potentially already processed today (%s). Skipping to prevent duplication.", order.name, order.last_payment_id)
+                if order.mollie_last_payment_status not in MOLLIE_TERMINAL_FAILURE_STATUSES:
+                    _logger.warning(
+                        "⏭️ Order %s already processed today (%s). Skipping to prevent duplication.",
+                        order.name, order.last_payment_id,
+                    )
                     continue
 
-            mollie_provider = self.env["payment.provider"].search([("code", "=", "mollie"), ("company_id", "=", order.company_id.id)], limit=1)
+            mollie_provider = order._get_mollie_provider(company=order.company_id)
             if not mollie_provider or not mollie_provider.mollie_api_key:
                 _logger.error("❌ Mollie API key missing for company %s", order.company_id.name)
                 continue
@@ -357,9 +501,8 @@ class SaleOrder(models.Model):
                 "Authorization": f"Bearer {mollie_provider.mollie_api_key}",
                 "Content-Type": "application/json",
             }
-            
+
             amount = round(order.amount_total, 2)
-            # ✅ IDEMPOTENCY KEY: Unique for this Order + this Specific Renewal Date
             idempotency_key = f"mollie-charge-{order.id}-{today.isoformat()}"
 
             payload = {
@@ -368,8 +511,14 @@ class SaleOrder(models.Model):
                 "mandateId": order.partner_id.mollie_mandate_id,
                 "description": f"Subscription renewal for {order.name}",
                 "sequenceType": "recurring",
-                "metadata": {"order_id": order.id, "renewal_date": today.isoformat()},
+                "metadata": {
+                    "order_id": order.id,
+                    "company_id": order.company_id.id,
+                    "renewal_date": today.isoformat(),
+                },
             }
+            if webhook_url:
+                payload["webhookUrl"] = webhook_url
 
             try:
                 response = order._mollie_api_request(
@@ -377,61 +526,61 @@ class SaleOrder(models.Model):
                     url="https://api.mollie.com/v2/payments",
                     json=payload,
                     headers=headers,
-                    idempotency_key=idempotency_key
+                    idempotency_key=idempotency_key,
                 )
                 data = response.json() if response is not None and response.content else {}
 
                 if response is None or response.status_code not in (200, 201):
-                    # 409 Conflict might happen if idempotency key is reused but payload differs (unlikely here)
                     order.message_post(body=f"❌ Mollie payment failed: {data.get('detail', data)}")
                     _logger.error("❌ Mollie payment failed for %s: %s", order.name, data)
                     continue
 
                 payment_id = data.get("id")
                 status = data.get("status")
+                now = fields.Datetime.now()
+                # ONLY 'paid' counts as paid — pending/open/authorized must keep invoice open
+                is_paid = (status == "paid")
 
                 order.sudo().write({
                     "last_payment_id": payment_id,
                     "mollie_last_payment_status": status,
                     "mollie_last_payment_amount": amount,
-                    "mollie_last_payment_checked_at": fields.Datetime.now(),
+                    "mollie_last_payment_checked_at": now,
                     "mollie_last_charged_date": today,
-                    "mollie_last_payment_paid": True if status in ("paid", "authorized", "pending") else False,
+                    "mollie_last_payment_paid": is_paid,
+                    "mollie_last_payment_paid_at": now if is_paid else False,
+                    "mollie_partial_chargeback": False,
+                    "mollie_charged_back_amount": 0.0,
                 })
-                
-                order.message_post(body=f"✅ Mollie Subscription Payment Initiated. ID: {payment_id} | Status: {status}")
+
+                order.message_post(
+                    body=f"✅ Mollie Subscription Payment Initiated. ID: {payment_id} | Status: {status}"
+                )
                 charged_orders |= order
+                charged_payloads[order.id] = data
 
             except Exception as e:
                 _logger.exception("⚠️ Mollie exception for %s", order.name)
                 order.message_post(body=f"⚠️ Mollie API exception: {str(e)}")
 
         if charged_orders:
-            _logger.info("🧾 Deferring to standard Odoo to generate invoices alongside B2B subscriptions...")
+            _logger.info("🧾 Deferring to standard sale_subscription to generate renewal invoices...")
 
-        # Let standard Odoo run the exact way it usually does (unbound to any specific recordset).
-        # It will natively search for ALL due subscriptions today (both B2B and our charged Mollie ones)
-        # and create invoices for them without our module breaking the loop.
         try:
-             res = super()._cron_recurring_create_invoice()
+            res = super()._cron_recurring_create_invoice()
         except Exception:
-             _logger.exception("⚠️ Standard subscription invoice creation failed")
-             res = False
+            _logger.exception("⚠️ Standard subscription invoice creation failed")
+            res = False
 
         if charged_orders:
-            # Final reconciliation loop for those just charged.
-            # Each order gets its own savepoint so that a serialization failure (e.g. a
-            # concurrent "Refresh Payment Status" cron touching the same account_move rows)
-            # only rolls back *that one order* and does not poison the entire transaction,
-            # allowing subsequent orders to be reconciled successfully.
-            _logger.info("💰 Reconciling the newly generated invoices for Mollie orders...")
+            _logger.info("💰 Creating payment transactions & applying status for charged Mollie renewals...")
             for order in charged_orders:
                 try:
                     with self.env.cr.savepoint():
-                        order._reconcile_with_mollie_payment()
+                        order._reconcile_with_mollie_payment(payment_data=charged_payloads.get(order.id))
                 except Exception:
                     _logger.exception(
-                        "⚠️ Failed to reconcile Mollie payment for order %s — "
+                        "⚠️ Failed to process Mollie renewal transaction for order %s — "
                         "savepoint rolled back; other orders are unaffected.",
                         order.name,
                     )
@@ -440,14 +589,12 @@ class SaleOrder(models.Model):
 
     def _subscription_post_success_free_renewal(self):
         """
-        Patch for Odoo Enterprise bug:
-        `_subscription_post_success_free_renewal` is internally called on a
-        multi-record set (e.g. two free subscriptions due on the same day)
-        but the method calls ensure_one(), causing:
-            ValueError: Expected singleton: sale.order(163087, 163092)
-
-        We iterate per-record so enterprise always receives exactly one record.
+        Safe per-record wrapper for _subscription_post_success_free_renewal when present
+        on the installed sale_subscription module.
         """
+        parent_method = getattr(super(), "_subscription_post_success_free_renewal", None)
+        if not parent_method:
+            return
         for order in self:
             try:
                 super(SaleOrder, order)._subscription_post_success_free_renewal()
@@ -456,248 +603,910 @@ class SaleOrder(models.Model):
                     "⚠️ _subscription_post_success_free_renewal failed for order %s", order.name
                 )
 
-    def _reconcile_with_mollie_payment(self):
-        """Helper to find the latest unpaid invoice and reconcile it with the Mollie payment."""
+    # -------------------------------------------------------------------------
+    # Payment Transaction & Invoice Helpers
+    # -------------------------------------------------------------------------
+    def _mollie_find_renewal_invoice(self, payment_id, tx=None, allow_paid=False):
+        """Find the renewal invoice corresponding to a Mollie payment_id."""
         self.ensure_one()
-        if not self.last_payment_id or not self.mollie_last_payment_paid:
-            return
+        if tx and tx.invoice_ids:
+            inv = tx.invoice_ids.sorted("id", reverse=True)[:1]
+            if inv:
+                return inv
 
         self.env.flush_all()
-        self.invalidate_recordset(['invoice_ids'])
-        
-        invoice = self.invoice_ids.filtered(
-            lambda inv: inv.state == 'posted' and inv.payment_state not in ('in_payment', 'paid', 'reversed')
+        self.invalidate_recordset(["invoice_ids"])
+
+        tagged = self.invoice_ids.filtered(
+            lambda inv: inv.mollie_payment_id == payment_id and inv.state in ("draft", "posted")
         ).sorted("id", reverse=True)[:1]
+        if tagged:
+            return tagged
 
-        if invoice:
-            _logger.info("💰 Reconciling invoice %s for order %s with Mollie payment %s", invoice.name, self.name, self.last_payment_id)
-            self._process_mollie_payment_success(self.last_payment_id, invoice.amount_total)
+        candidates = self.invoice_ids.filtered(
+            lambda inv: inv.state in ("draft", "posted")
+            and (allow_paid or inv.payment_state not in ("in_payment", "paid", "reversed"))
+        ).sorted("id", reverse=True)[:1]
+        return candidates
 
-    # -------------------------------------------------------------------------
-    # Manual + webhook + cron refresh payment status
-    # -------------------------------------------------------------------------
-    def action_refresh_last_mollie_payment_status(self):
-        for order in self:
-            mollie_provider = self.env["payment.provider"].search([
-                ("code", "=", "mollie"),
-                ("company_id", "=", order.company_id.id)
-            ], limit=1)
-            api_key = getattr(mollie_provider, "mollie_api_key", False)
-            if not api_key:
-                _logger.warning("❌ Mollie API key missing for order %s (Company: %s)", order.name, order.company_id.name)
-                continue
+    def _mollie_build_unique_tx_reference(self, payment_id, invoice=None):
+        """Build a unique payment.transaction reference containing the invoice number and tr_ ID."""
+        self.ensure_one()
+        prefix = invoice.name if (invoice and invoice.name and invoice.name != "/") else self.name
+        base_ref = f"{prefix} - {payment_id}" if prefix else payment_id
+        Tx = self.env["payment.transaction"].sudo()
+        ref = base_ref
+        counter = 1
+        while Tx.search_count([("reference", "=", ref)]):
+            counter += 1
+            ref = f"{base_ref} ({counter})"
+        return ref
 
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            }
-
-            payment_id = order.last_payment_id
-            if not payment_id:
-                continue
-
-            old_status = order.mollie_last_payment_status
-            try:
-                resp = order._mollie_api_request(
-                    method="GET",
-                    url=f"https://api.mollie.com/v2/payments/{payment_id}",
-                    headers=headers,
-                    timeout=15,
-                    max_retries=3,
-                )
-                if resp is None or resp.status_code != 200:
-                    text = resp.text if resp is not None else "No response"
-                    status_code = resp.status_code if resp is not None else "N/A"
-                    _logger.warning("⚠️ Mollie status fetch failed for %s (Status %s): %s", payment_id, status_code, text)
-                    continue
-
-                data = resp.json() if resp.content else {}
-                status = data.get("status")
-                
-                # SEPA Direct Debits (esp. in test mode) are often 'pending' for several days.
-                # We consider them successful in Odoo if they are paid, authorized, or pending
-                paid = True if status in ("paid", "authorized", "pending") else False
-                now = fields.Datetime.now()
-
-                amount_data = data.get("amount") or {}
-                try:
-                    amount_value = float(amount_data.get("value") or 0.0)
-                except (ValueError, TypeError):
-                    amount_value = 0.0
-
-                paid_at = False
-                paid_at_str = data.get("paidAt") or data.get("authorizedAt") or data.get("createdAt")
-                if paid_at_str:
-                    try:
-                        paid_at = date_parser.isoparse(paid_at_str).replace(tzinfo=None)
-                    except Exception:
-                        paid_at = False
-
-                vals = {
-                    "mollie_last_payment_status": status,
-                    "mollie_last_payment_paid": paid,
-                    "mollie_last_payment_amount": amount_value,
-                    "mollie_last_payment_paid_at": paid_at,
-                    "mollie_last_payment_checked_at": now,
-                }
-
-                if paid:
-                    vals["mollie_last_payment_unpaid_since"] = False
-                    order._process_mollie_payment_success(payment_id, amount_value)
-
-                    if old_status == 'pending' and status in ('paid', 'authorized'):
-                        # Post manual message since it didn't ping during 'pending' registration
-                        invoice = order.invoice_ids.filtered(lambda i: i.state == 'posted').sorted('id', reverse=True)[:1]
-                        inv_name = invoice.name if invoice else "Invoice"
-                        order.message_post(body=f"✅ Mollie payment {payment_id} has cleared. {inv_name} is now fully paid.")
-                else:
-                    if not order.mollie_last_payment_unpaid_since:
-                        vals["mollie_last_payment_unpaid_since"] = now
-                    # If status is terminal failure, reverse any Odoo payment already created
-                    if status in ("failed", "canceled", "expired") and order.mollie_last_payment_status != status:
-                        order._process_mollie_payment_failure(payment_id, status)
-
-                order.sudo().write(vals)
-
-            except Exception as e:
-                _logger.exception("⚠️ Mollie status exception for order %s: %s", order.name, e)
-
-    def _process_mollie_payment_failure(self, payment_id, status):
+    def _mollie_find_or_create_transaction(self, payment_id, amount_value, invoice=None, mollie_method_code=None):
         """
-        Reverse an Odoo payment that was created for a Mollie payment which subsequently
-        failed/cancelled/expired. This un-reconciles the invoice and resets it to Not Paid.
+        Idempotently find or create a payment.transaction for a Mollie renewal payment.
+        - provider = Mollie (scoped to invoice/order company)
+        - provider_reference = tr_...
+        - invoice_ids = renewal invoice
+        - operation = 'offline'
+        - mollie_subscription_order_id = self (avoids triggering sale.order confirmation hooks)
         """
         self.ensure_one()
-        _logger.info("⚠️ Mollie payment %s is '%s' — checking if reversal is needed for order %s", payment_id, status, self.name)
-
-        existing_payment = self.env["account.payment"].sudo().search([
-            ("mollie_payment_id", "=", payment_id),
+        Tx = self.env["payment.transaction"].sudo()
+        tx = Tx.search([
+            ("provider_reference", "=", payment_id),
+            ("provider_id.code", "=", "mollie"),
         ], limit=1)
 
-        if not existing_payment:
-            _logger.info("ℹ️ No Odoo payment found for Mollie payment %s — nothing to reverse", payment_id)
-            return
+        if tx:
+            write_vals = {"mollie_last_checked_at": fields.Datetime.now()}
+            if not tx.mollie_subscription_order_id:
+                write_vals["mollie_subscription_order_id"] = self.id
+            if invoice and invoice not in tx.invoice_ids:
+                write_vals["invoice_ids"] = [Command.link(invoice.id)]
+                if tx.state in ("draft", "pending") and invoice.name and invoice.name != "/" and invoice.name not in (tx.reference or ""):
+                    write_vals["reference"] = self._mollie_build_unique_tx_reference(payment_id, invoice=invoice)
+            tx.write(write_vals)
+            if invoice and not invoice.mollie_payment_id:
+                invoice.sudo().write({"mollie_payment_id": payment_id})
+            return tx
 
-        if existing_payment.state == 'cancel':
-            _logger.info("ℹ️ Payment %s is already cancelled — skipping reversal", existing_payment.name)
-            return
+        company = (invoice.company_id if invoice else False) or self.company_id
+        provider = self._get_mollie_provider(company=company)
+        if not provider:
+            raise UserError(_("No Mollie payment provider found for company '%s'.", company.name))
+        if not provider.journal_id:
+            raise UserError(_(
+                "Mollie payment provider '%s' (company '%s') has no Payment Journal configured.",
+                provider.name, company.name,
+            ))
+        method_lines = provider.journal_id.inbound_payment_method_line_ids.filtered(
+            lambda l: l.payment_provider_id == provider
+        )
+        if not method_lines:
+            raise UserError(_(
+                "Journal '%s' has no inbound payment method line linked to provider '%s'.",
+                provider.journal_id.display_name, provider.name,
+            ))
 
-        try:
-            # action_cancel() on account.payment reverses the journal entry and un-reconciles
-            existing_payment.sudo().action_cancel()
-            _logger.info("🔄 Payment %s cancelled/reversed for Mollie payment %s (status=%s)",
-                         existing_payment.name, payment_id, status)
-            self.message_post(
-                body=f"🔴 Mollie payment {payment_id} was {status}.\n"
-                     f"Odoo payment {existing_payment.name} has been reversed.\n"
-                     f"Invoice is back to Not Paid — please retry or contact customer."
-            )
-        except Exception:
-            _logger.exception("❌ Failed to reverse Odoo payment %s for Mollie payment %s",
-                              existing_payment.name, payment_id)
+        payment_method = self._get_mollie_payment_method(provider, mollie_method_code=mollie_method_code)
+        if not payment_method:
+            raise UserError(_("No payment.method record found for Mollie provider '%s'.", provider.name))
 
-    def _process_mollie_payment_success(self, payment_id, amount_value):
+        tx_amount = (
+            invoice.amount_residual
+            if (invoice and invoice.amount_residual and invoice.amount_residual > 0)
+            else (amount_value or (invoice.amount_total if invoice else self.amount_total))
+        )
+        tx_currency = (invoice.currency_id if invoice else False) or self.currency_id
+        reference = self._mollie_build_unique_tx_reference(payment_id, invoice=invoice)
+
+        tx_vals = {
+            "provider_id": provider.id,
+            "payment_method_id": payment_method.id,
+            "reference": reference,
+            "provider_reference": payment_id,
+            "amount": tx_amount,
+            "currency_id": tx_currency.id,
+            "partner_id": self.partner_id.id,
+            "operation": "offline",
+            "mollie_subscription_order_id": self.id,
+            "mollie_last_checked_at": fields.Datetime.now(),
+        }
+        if invoice:
+            tx_vals["invoice_ids"] = [Command.set(invoice.ids)]
+
+        tx = Tx.with_company(company).create(tx_vals)
+        if invoice and not invoice.mollie_payment_id:
+            invoice.sudo().write({"mollie_payment_id": payment_id})
+
+        _logger.info(
+            "🧾 Created payment.transaction %s (provider_reference=%s) for order %s / invoice %s",
+            tx.reference, payment_id, self.name, invoice.name if invoice else "N/A",
+        )
+        return tx
+
+    def _reconcile_with_mollie_payment(self, payment_data=None):
         """
-        Process successful Mollie payment:
-        - prevent duplicates
-        - create account.payment
-        - post + reconcile with latest unpaid invoice
-        -> invoice.payment_state becomes paid automatically
+        Called right after standard subscription invoice creation in _cron_recurring_create_invoice.
+        Always creates the Mollie payment.transaction for the renewal invoice:
+        - If status == 'paid': finalizes transaction & posts PMOLLI/... payment on Mollie journal.
+        - If status in ('pending', 'open', 'authorized'): marks transaction pending; invoice stays OPEN.
+        - If status in terminal failure states: runs unified failure handler.
+        """
+        self.ensure_one()
+        payment_id = self.last_payment_id
+        if not payment_id:
+            return
+
+        status = (payment_data or {}).get("status") or self.mollie_last_payment_status
+        mollie_method_code = (payment_data or {}).get("method")
+        amount_value = self.mollie_last_payment_amount or self.amount_total
+        if payment_data:
+            amount_data = payment_data.get("amount") or {}
+            try:
+                parsed_amt = float(amount_data.get("value") or 0.0)
+                if parsed_amt > 0:
+                    amount_value = parsed_amt
+            except (ValueError, TypeError):
+                pass
+
+        if status == "paid":
+            self._process_mollie_payment_success(
+                payment_id,
+                amount_value,
+                mollie_method_code=mollie_method_code,
+            )
+        elif status in MOLLIE_PENDING_STATUSES:
+            self._process_mollie_payment_pending(
+                payment_id,
+                status,
+                amount_value,
+                mollie_method_code=mollie_method_code,
+            )
+        elif status in MOLLIE_TERMINAL_FAILURE_STATUSES:
+            self._mollie_handle_payment_failure(
+                payment_id,
+                status,
+                amount_value=amount_value,
+            )
+
+    def _process_mollie_payment_pending(self, payment_id, status, amount_value, tx=None, mollie_method_code=None):
+        """
+        Keep a pending/open/authorized Mollie renewal payment in pending state on payment.transaction.
+        Does NOT register an account.payment — the invoice remains open until Mollie reports 'paid'.
+        """
+        self.ensure_one()
+        invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=False)
+        if invoice and invoice.state == "draft":
+            invoice.sudo().action_post()
+
+        tx = tx or self._mollie_find_or_create_transaction(
+            payment_id,
+            amount_value,
+            invoice=invoice,
+            mollie_method_code=mollie_method_code,
+        )
+        if invoice and invoice not in tx.invoice_ids:
+            tx.sudo().write({"invoice_ids": [Command.link(invoice.id)]})
+        if invoice and not invoice.mollie_payment_id:
+            invoice.sudo().write({"mollie_payment_id": payment_id})
+
+        if tx.state == "draft":
+            tx._set_pending(
+                state_message=f"Mollie payment {payment_id} is '{status}' (awaiting settlement)."
+            )
+        tx.sudo().write({"mollie_last_checked_at": fields.Datetime.now()})
+
+        _logger.info(
+            "⏳ Mollie payment %s is '%s' for order %s — transaction %s kept pending, invoice %s stays open.",
+            payment_id, status, self.name, tx.reference, invoice.name if invoice else "N/A",
+        )
+        return tx
+
+    def _process_mollie_payment_success(
+        self,
+        payment_id,
+        amount_value,
+        tx=None,
+        invoice=None,
+        mollie_method_code=None,
+        paid_at=False,
+    ):
+        """
+        Process a confirmed 'paid' Mollie renewal payment via Odoo's standard payment.transaction flow:
+        - Idempotent per tr_... payment_id (no duplicate payments on duplicate webhooks or polls)
+        - Creates/reuses payment.transaction (provider=Mollie, provider_reference=tr_..., invoice_ids=[invoice])
+        - Calls _set_done() + _post_process() so Odoo creates the account.payment (PMOLLI/...) on
+          the Mollie journal using the Mollie payment method line (outstanding account 103001)
+          and reconciles it with the renewal invoice.
         """
         self.ensure_one()
         _logger.info("✅ Processing Mollie payment success payment_id=%s order=%s", payment_id, self.name)
 
-        # Duplicate check: use move_id.state (Odoo 17+/18 — account.payment.state != 'posted')
+        now = fields.Datetime.now()
+        if tx is None:
+            tx = self.env["payment.transaction"].sudo().search([
+                ("provider_reference", "=", payment_id),
+                ("provider_id.code", "=", "mollie"),
+            ], limit=1)
+
+        # Idempotency check 1: payment already created on the transaction and still active
+        if tx and tx.payment_id and not tx.payment_id.mollie_reversal_move_id:
+            pay = tx.payment_id
+            if pay.state != "cancel" and (not pay.move_id or pay.move_id.state == "posted"):
+                tx.sudo().write({
+                    "mollie_paid_at": paid_at or tx.mollie_paid_at or now,
+                    "mollie_last_checked_at": now,
+                })
+                _logger.info("⏭️ Mollie payment %s already posted via tx %s (%s).", payment_id, tx.reference, pay.name)
+                return True
+
+        # Idempotency check 2: pre-existing active account.payment tagged with mollie_payment_id
         existing_payment = self.env["account.payment"].sudo().search([
             ("mollie_payment_id", "=", payment_id),
+            ("mollie_reversal_move_id", "=", False),
         ], limit=1)
-        if existing_payment and existing_payment.move_id and existing_payment.move_id.state in ("posted",):
+        if existing_payment and existing_payment.state != "cancel" and (
+            not existing_payment.move_id or existing_payment.move_id.state == "posted"
+        ):
             _logger.info("⏭️ Mollie payment %s already posted in Odoo (%s).", payment_id, existing_payment.name)
-            return True
-        elif existing_payment:
-            _logger.info("🔁 Found existing payment %s but state=%s — will attempt reconciliation again.", existing_payment.name, existing_payment.move_id.state if existing_payment.move_id else 'no move')
-
-        # Force a fresh database read of invoice_ids to avoid stale cache
-        self.env.flush_all()
-        self.invalidate_recordset(['invoice_ids'])
-        all_invoices = self.invoice_ids
-        _logger.info("🔍 All invoice_ids for order %s: %s", self.name, all_invoices.mapped(lambda i: f'{i.name}(state={i.state},pay_state={i.payment_state})'))
-        invoices = all_invoices.filtered(lambda inv: inv.state in ("draft", "posted") and inv.payment_state not in ("in_payment", "paid", "reversed"))
-        _logger.info("🔍 Invoices eligible for reconciliation on order %s: %s", self.name, invoices.mapped('name'))
-        if not invoices:
-            _logger.warning("⚠️ No eligible invoices for order %s — all are already paid or there are no invoices.", self.name)
+            if tx:
+                tx.sudo().write({
+                    "mollie_paid_at": paid_at or tx.mollie_paid_at or now,
+                    "mollie_last_checked_at": now,
+                })
             return True
 
-        invoice = invoices.sorted("id", reverse=True)[:1]
+        # Find the renewal invoice
+        if invoice is None:
+            invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=False)
         if not invoice:
-            return True
-        invoice = invoice[0]
-
-        if invoice.state == "draft":
-            invoice.action_post()
-
-        if invoice.payment_state in ("in_payment", "paid"):
-            return True
-
-        invoice_company = invoice.company_id or self.company_id
-        journal = self.env["account.journal"].with_company(invoice_company).search([
-            ("type", "=", "bank"),
-            ("company_id", "=", invoice_company.id),
-        ], limit=1)
-        if not journal:
-            _logger.error("❌ No bank journal found for company %s (order %s)", invoice_company.name, self.name)
-            return False
-
-        payment_method_line = journal.inbound_payment_method_line_ids[:1]
-        if not payment_method_line:
-            _logger.error("❌ No inbound payment method line on journal %s", journal.display_name)
-            return False
-
-        pay_amount = invoice.amount_residual or amount_value
-
-        try:
-            # Use Odoo's native payment register wizard — handles all journal configurations
-            # (including Outstanding Receipts transit accounts) and auto-reconciles with invoice.
-            payment_register = self.env['account.payment.register'].with_company(invoice_company).with_context(
-                active_model='account.move',
-                active_ids=invoice.ids,
-            ).sudo().create({
-                'payment_date': fields.Date.context_today(self),
-                'amount': pay_amount,
-                'journal_id': journal.id,
-                'payment_method_line_id': payment_method_line.id,
-            })
-            
-            existing_msg_ids = self.message_ids.ids
-            payments = payment_register._create_payments()
-
-            if self.mollie_last_payment_status == 'pending':
-                new_msgs = self.message_ids.filtered(lambda m: m.id not in existing_msg_ids)
-                for msg in new_msgs:
-                    if msg.body and 'paid' in str(msg.body).lower() and 'invoice' in str(msg.body).lower():
-                        msg.sudo().unlink()
-
-            # Tag the created payment(s) with the Mollie payment ID for future deduplication
-            if payments:
-                payments.sudo().write({'mollie_payment_id': payment_id})
-                _logger.info("🏷️ Tagged payment(s) %s with mollie_payment_id=%s", payments.mapped('name'), payment_id)
-
-            invoice.invalidate_recordset(['payment_state', 'amount_residual'])
-            _logger.info(
-                "✅ Mollie payment reconciled | Invoice %s payment_state=%s amount_residual=%s",
-                invoice.name, invoice.payment_state, invoice.amount_residual,
+            _logger.warning(
+                "⚠️ No eligible unpaid invoice for order %s / payment %s — already paid or no invoice yet.",
+                self.name, payment_id,
             )
             return True
 
+        if invoice.state == "draft":
+            invoice.sudo().action_post()
 
-        except Exception as e:
-            _logger.exception("❌ Failed to register Mollie payment for order %s: %s", self.name, str(e))
+        if invoice.payment_state in ("in_payment", "paid"):
+            if not invoice.mollie_payment_id:
+                invoice.sudo().write({"mollie_payment_id": payment_id})
+            return True
+
+        tx = self._mollie_find_or_create_transaction(
+            payment_id,
+            amount_value,
+            invoice=invoice,
+            mollie_method_code=mollie_method_code,
+        )
+
+        # Transition transaction to done and run Odoo's standard post-processing to create & reconcile PMOLLI/...
+        if tx.state != "done":
+            tx._set_done()
+
+        if not tx.payment_id:
+            if not tx.is_post_processed:
+                tx._post_process()
+            # Safety net if post_process had already run earlier while in another state
+            if not tx.payment_id:
+                tx._create_payment()
+
+        tx.sudo().write({
+            "mollie_paid_at": paid_at or tx.mollie_paid_at or now,
+            "mollie_last_checked_at": now,
+        })
+
+        payment = tx.payment_id
+        if payment:
+            self.env.flush_all()
+            invoice.invalidate_recordset(["payment_state", "amount_residual"])
+            # Ensure reconciliation if standard _create_payment left receivable lines unreconciled
+            if invoice.payment_state not in ("in_payment", "paid") and payment.move_id and payment.move_id.state == "posted":
+                pay_recv = payment.move_id.line_ids.filtered(
+                    lambda l: l.account_id.account_type == "asset_receivable" and not l.reconciled
+                )
+                inv_recv = invoice.line_ids.filtered(
+                    lambda l: l.account_id.account_type == "asset_receivable" and not l.reconciled
+                )
+                matching_accounts = pay_recv.mapped("account_id") & inv_recv.mapped("account_id")
+                if matching_accounts:
+                    lines_to_reconcile = (pay_recv | inv_recv).filtered(
+                        lambda l: l.account_id in matching_accounts
+                    )
+                    if lines_to_reconcile:
+                        lines_to_reconcile.sudo().reconcile()
+                        invoice.invalidate_recordset(["payment_state", "amount_residual"])
+
+            _logger.info(
+                "✅ Mollie payment %s posted as %s (journal=%s, method=%s) | Invoice %s payment_state=%s residual=%s",
+                payment_id,
+                payment.name,
+                payment.journal_id.display_name,
+                payment.payment_method_line_id.display_name,
+                invoice.name,
+                invoice.payment_state,
+                invoice.amount_residual,
+            )
+            return True
+
+        _logger.error("❌ Transaction %s reached done but no account.payment was created for %s.", tx.reference, payment_id)
+        return False
+
+    # -------------------------------------------------------------------------
+    # Chargeback Detection & Payment Reversal / Unified Failure Handling
+    # -------------------------------------------------------------------------
+    def _mollie_extract_chargeback_info(self, data, headers=None):
+        """
+        Inspect a Mollie v2 payment payload for chargebacks.
+        In Mollie API v2, a charged-back payment keeps status == 'paid' and populates
+        amountChargedBack (and _links.chargebacks). Also handles explicit status == 'charged_back'.
+
+        Returns:
+            tuple(chargeback_type, charged_back_amount)
+            where chargeback_type is one of ('none', 'partial', 'full').
+        """
+        self.ensure_one()
+        status = data.get("status")
+        amount_data = data.get("amount") or {}
+        try:
+            total_amount = float(amount_data.get("value") or 0.0)
+        except (ValueError, TypeError):
+            total_amount = 0.0
+
+        cb_data = data.get("amountChargedBack") or {}
+        try:
+            charged_back_amount = float(cb_data.get("value") or 0.0)
+        except (ValueError, TypeError):
+            charged_back_amount = 0.0
+
+        # Fallback: if amountChargedBack is absent/zero but _links.chargebacks is present, query chargebacks endpoint
+        links = data.get("_links") or {}
+        cb_link = (links.get("chargebacks") or {}).get("href")
+        if charged_back_amount <= 0.0 and cb_link and headers:
+            try:
+                cb_resp = self._mollie_api_request(
+                    method="GET",
+                    url=cb_link,
+                    headers=headers,
+                    timeout=15,
+                    max_retries=2,
+                )
+                if cb_resp is not None and cb_resp.status_code == 200 and cb_resp.content:
+                    cb_list = (cb_resp.json().get("_embedded") or {}).get("chargebacks") or []
+                    for cb in cb_list:
+                        if cb.get("reversedAt"):
+                            continue
+                        try:
+                            charged_back_amount += float((cb.get("amount") or {}).get("value") or 0.0)
+                        except (ValueError, TypeError):
+                            pass
+            except Exception as err:
+                _logger.warning("⚠️ Failed to fetch Mollie chargebacks link %s: %s", cb_link, err)
+
+        if status == "charged_back" and charged_back_amount <= 0.0:
+            charged_back_amount = total_amount or self.mollie_last_payment_amount or self.amount_total
+            return ("full", charged_back_amount)
+
+        precision = (self.currency_id.rounding if self.currency_id else 0.01) or 0.01
+        if float_compare(charged_back_amount, 0.0, precision_rounding=precision) <= 0:
+            return ("none", 0.0)
+
+        if total_amount > 0.0 and float_compare(charged_back_amount, total_amount, precision_rounding=precision) < 0:
+            return ("partial", charged_back_amount)
+
+        return ("full", charged_back_amount)
+
+    def _mollie_reverse_or_cancel_payment(self, payment, payment_id, status):
+        """
+        Safely reverse or cancel a registered account.payment so the invoice reopens:
+        1. Unreconcile receivable lines (breaks reconciliation with the invoice).
+        2. Try action_draft() + action_cancel() inside a savepoint when no other lines
+           (e.g. bank/Mollie settlement) remain reconciled.
+        3. If direct cancellation fails (locked period, hashed/inalterable journal, or
+           settled liquidity line), create and post a reversal journal entry in the
+           current open period and reconcile its receivable line with the original payment.
+
+        Does NOT swallow exceptions — raises on failure so callers do NOT advance
+        mollie_last_payment_status and can retry later.
+        """
+        self.ensure_one()
+        payment = payment.sudo()
+
+        if payment.state == "cancel" or (payment.move_id and payment.move_id.state == "cancel"):
+            _logger.info("ℹ️ Payment %s is already cancelled — skipping reversal.", payment.name)
+            return ("already_cancelled", False)
+
+        if payment.mollie_reversal_move_id:
+            _logger.info(
+                "ℹ️ Payment %s already has reversal entry %s — skipping reversal.",
+                payment.name, payment.mollie_reversal_move_id.name,
+            )
+            return ("already_reversed", payment.mollie_reversal_move_id)
+
+        move = payment.move_id
+
+        # Step 1: Unreconcile receivable lines so the invoice is detached immediately
+        if move:
+            recv_lines = move.line_ids.filtered(
+                lambda l: l.account_id.account_type == "asset_receivable" and l.reconciled
+            )
+            if recv_lines:
+                recv_lines.sudo().remove_move_reconcile()
+
+        # Step 2: Attempt direct action_draft() + action_cancel() if no other lines (e.g. bank statement) are reconciled
+        other_reconciled = move.line_ids.filtered("reconciled") if move else self.env["account.move.line"]
+        if not other_reconciled:
+            try:
+                with self.env.cr.savepoint():
+                    if payment.state != "draft":
+                        payment.action_draft()
+                    payment.action_cancel()
+                if payment.state == "cancel" or (payment.move_id and payment.move_id.state == "cancel"):
+                    _logger.info(
+                        "🔄 Payment %s cancelled for Mollie payment %s (status=%s).",
+                        payment.name, payment_id, status,
+                    )
+                    return ("cancelled", False)
+            except Exception as cancel_err:
+                _logger.warning(
+                    "⚠️ Direct draft/cancel of payment %s failed (%s); falling back to reversal entry.",
+                    payment.name, cancel_err,
+                )
+
+        # Step 3: Fallback to reversal journal entry (locked period, inalterable journal, or settled liquidity line)
+        if not move or move.state != "posted":
+            raise UserError(_(
+                "Cannot cancel or reverse payment %s (state=%s) for Mollie payment %s.",
+                payment.name, payment.state, payment_id,
+            ))
+
+        # Ensure receivable lines are unreconciled before reversing
+        recv_lines = move.line_ids.filtered(
+            lambda l: l.account_id.account_type == "asset_receivable" and l.reconciled
+        )
+        if recv_lines:
+            recv_lines.sudo().remove_move_reconcile()
+
+        reversal_ref = f"Reversal of {payment.name} (Mollie {status}: {payment_id})"
+        reversal_moves = move.sudo()._reverse_moves(
+            default_values_list=[{
+                "date": fields.Date.context_today(self),
+                "ref": reversal_ref,
+            }],
+            cancel=False,
+        )
+        reversal_move = reversal_moves[:1]
+        if not reversal_move:
+            raise UserError(_("Failed to create reversal journal entry for payment %s.", payment.name))
+
+        if reversal_move.state == "draft":
+            reversal_move.sudo().action_post()
+
+        # Reconcile original payment's receivable line against the reversal move's receivable line
+        # so the partner ledger nets to zero while the invoice stays Not Paid.
+        orig_recv = move.line_ids.filtered(
+            lambda l: l.account_id.account_type == "asset_receivable" and not l.reconciled
+        )
+        rev_recv = reversal_move.line_ids.filtered(
+            lambda l: l.account_id.account_type == "asset_receivable" and not l.reconciled
+        )
+        if orig_recv and rev_recv:
+            (orig_recv | rev_recv).sudo().reconcile()
+
+        payment.write({"mollie_reversal_move_id": reversal_move.id})
+        _logger.info(
+            "🔄 Created reversal entry %s for locked/reconciled payment %s (Mollie %s, status=%s).",
+            reversal_move.name, payment.name, payment_id, status,
+        )
+        return ("reversed", reversal_move)
+
+    def _mollie_handle_payment_failure(
+        self,
+        payment_id,
+        status,
+        tx=None,
+        invoice=None,
+        amount_value=0.0,
+        charged_back_amount=0.0,
+    ):
+        """
+        Unified failure handler for ALL Mollie renewal failures:
+        failed, canceled, expired, and full charged_back.
+
+        Order of operations (strictly preserved so failures can retry):
+        1. Unreconcile and cancel/reverse any posted account.payment for payment_id.
+           If reversal raises an exception, DO NOT update mollie_last_payment_status — let it bubble.
+        2. Mark payment.transaction as canceled (and record chargeback metadata if applicable).
+        3. Update sale.order status fields:
+           - mollie_last_payment_status = status ('charged_back' for chargebacks)
+           - mollie_last_payment_paid = False
+           - mollie_last_payment_unpaid_since = now (if empty)
+        4. If config flag 'Pause subscription on Mollie payment failure' is enabled,
+           set subscription_state = '4_paused' and log in chatter.
+        5. Log clear details in chatter on the order (and reopened invoice).
+        """
+        self.ensure_one()
+        now = fields.Datetime.now()
+        old_status = self.mollie_last_payment_status
+
+        if tx is None:
+            tx = self.env["payment.transaction"].sudo().search([
+                ("provider_reference", "=", payment_id),
+                ("provider_id.code", "=", "mollie"),
+            ], limit=1)
+
+        # Gather all Odoo payments associated with this Mollie tr_... payment_id
+        payments = self.env["account.payment"].sudo().search([
+            ("mollie_payment_id", "=", payment_id),
+        ])
+        if tx and tx.payment_id:
+            payments |= tx.payment_id.sudo()
+
+        reversed_descriptions = []
+        affected_invoices = self.env["account.move"]
+        if invoice:
+            affected_invoices |= invoice
+        if tx and tx.invoice_ids:
+            affected_invoices |= tx.invoice_ids
+
+        # Step 1: Reverse/cancel every active payment. Exceptions MUST NOT be swallowed silently.
+        for pay in payments:
+            if pay.move_id:
+                # Capture any invoices currently reconciled with this payment before unreconciling
+                reconciled_inv = pay.reconciled_invoice_ids if "reconciled_invoice_ids" in pay._fields else self.env["account.move"]
+                affected_invoices |= reconciled_inv
+            outcome, rev_move = self._mollie_reverse_or_cancel_payment(pay, payment_id, status)
+            if outcome == "cancelled":
+                reversed_descriptions.append(f"{pay.name} (cancelled)")
+            elif outcome == "reversed":
+                reversed_descriptions.append(f"{pay.name} (reversed via {rev_move.name})")
+
+        # Step 2: Update payment.transaction
+        if tx:
+            tx_msg = f"Mollie payment {payment_id} status: {status}."
+            if tx.state in ("draft", "pending", "authorized"):
+                tx._set_canceled(state_message=tx_msg)
+            elif tx.state == "done":
+                # Odoo's _set_canceled() ignores 'done' transactions; explicitly update for chargebacks
+                tx.sudo().write({
+                    "state": "cancel",
+                    "state_message": tx_msg,
+                })
+            tx_extra = {"mollie_last_checked_at": now}
+            if status == "charged_back":
+                tx_extra.update({
+                    "mollie_chargeback_status": "full",
+                    "mollie_charged_back_amount": charged_back_amount or tx.amount,
+                })
+            tx.sudo().write(tx_extra)
+
+        # Invalidate affected invoices so payment_state reflects reopened state
+        if affected_invoices:
+            self.env.flush_all()
+            affected_invoices.invalidate_recordset(["payment_state", "amount_residual"])
+
+        # Step 3: Update sale.order status fields ONLY AFTER reversal succeeded
+        order_vals = {
+            "mollie_last_payment_status": status,
+            "mollie_last_payment_paid": False,
+            "mollie_last_payment_checked_at": now,
+        }
+        if not self.mollie_last_payment_unpaid_since:
+            order_vals["mollie_last_payment_unpaid_since"] = now
+        if status == "charged_back":
+            order_vals["mollie_charged_back_amount"] = charged_back_amount or amount_value or self.mollie_last_payment_amount
+            order_vals["mollie_partial_chargeback"] = False
+        self.sudo().write(order_vals)
+
+        # Step 4: Optional Auto-Pause via ir.config_parameter flag
+        auto_paused = False
+        if self._is_mollie_auto_pause_enabled():
+            if "subscription_state" in self._fields and self.subscription_state != "4_paused":
+                self.sudo().write({"subscription_state": "4_paused"})
+                auto_paused = True
+
+        # Step 5: Chatter logging (avoid duplicate spam if already processed with same status & no new reversal)
+        if reversed_descriptions or old_status != status or auto_paused:
+            inv_list = ", ".join(affected_invoices.mapped("name")) if affected_invoices else "N/A"
+            lines = [f"🔴 Mollie payment {payment_id} status is '{status}'."]
+            if reversed_descriptions:
+                lines.append(f"Odoo payment(s) updated: {', '.join(reversed_descriptions)}.")
+                lines.append(f"Invoice(s) reopened to Not Paid: {inv_list}.")
+            elif affected_invoices:
+                lines.append(f"Invoice(s) remain open: {inv_list}.")
+            if auto_paused:
+                lines.append("⏸️ Subscription automatically paused (subscription_state = '4_paused').")
+            self.message_post(body="\n".join(lines))
+
+            if reversed_descriptions:
+                for inv in affected_invoices:
+                    inv.message_post(
+                        body=(
+                            f"🔴 Reopened due to Mollie payment {payment_id} ({status}). "
+                            f"Reversed payment(s): {', '.join(reversed_descriptions)}."
+                        )
+                    )
+
+        return True
+
+    def _process_mollie_payment_failure(self, payment_id, status):
+        """Backwards-compatible alias delegating to the unified failure handler."""
+        return self._mollie_handle_payment_failure(payment_id, status)
+
+    # -------------------------------------------------------------------------
+    # Status Synchronization (shared by Webhook, Cron 105, and Manual Refresh)
+    # -------------------------------------------------------------------------
+    def _mollie_sync_payment_data(self, payment_id, data, tx=None, headers=None):
+        """
+        Apply a verified Mollie v2 GET /v2/payments/{id} payload to this sale order,
+        its payment.transaction, and its renewal invoice.
+        """
+        self.ensure_one()
+        now = fields.Datetime.now()
+        old_status = self.mollie_last_payment_status
+        status = data.get("status")
+        mollie_method_code = data.get("method")
+
+        amount_data = data.get("amount") or {}
+        try:
+            amount_value = float(amount_data.get("value") or 0.0)
+        except (ValueError, TypeError):
+            amount_value = 0.0
+
+        paid_at = False
+        paid_at_str = data.get("paidAt")
+        if paid_at_str:
+            try:
+                paid_at = date_parser.isoparse(paid_at_str).replace(tzinfo=None)
+            except Exception:
+                paid_at = False
+
+        if tx is None:
+            tx = self.env["payment.transaction"].sudo().search([
+                ("provider_reference", "=", payment_id),
+                ("provider_id.code", "=", "mollie"),
+            ], limit=1)
+
+        # 1. Chargeback detection (Mollie v2 keeps status == 'paid' on chargebacks!)
+        cb_type, charged_back_amount = self._mollie_extract_chargeback_info(data, headers=headers)
+
+        if cb_type == "full":
+            return self._mollie_handle_payment_failure(
+                payment_id,
+                "charged_back",
+                tx=tx,
+                amount_value=amount_value,
+                charged_back_amount=charged_back_amount,
+            )
+
+        if cb_type == "partial":
+            prev_cb_amount = (
+                tx.mollie_charged_back_amount if tx else self.mollie_charged_back_amount
+            ) or 0.0
+            precision = (self.currency_id.rounding if self.currency_id else 0.01) or 0.01
+            is_new_partial = (
+                not self.mollie_partial_chargeback
+                or float_compare(charged_back_amount, prev_cb_amount, precision_rounding=precision) != 0
+            )
+
+            self.sudo().write({
+                "mollie_partial_chargeback": True,
+                "mollie_charged_back_amount": charged_back_amount,
+                "mollie_last_payment_checked_at": now,
+            })
+            if tx:
+                tx.sudo().write({
+                    "mollie_chargeback_status": "partial",
+                    "mollie_charged_back_amount": charged_back_amount,
+                    "mollie_last_checked_at": now,
+                })
+
+            if is_new_partial:
+                _logger.warning(
+                    "⚠️ Partial chargeback detected for order %s / payment %s: %.2f of %.2f %s — flagged for Finance.",
+                    self.name, payment_id, charged_back_amount, amount_value, self.currency_id.name or "EUR",
+                )
+                msg = (
+                    f"⚠️ Partial chargeback reported by Mollie for payment {payment_id}: "
+                    f"{charged_back_amount:.2f} {self.currency_id.name or 'EUR'} of {amount_value:.2f}. "
+                    f"Invoice was NOT automatically reopened — Finance review required."
+                )
+                self.message_post(body=msg)
+                inv = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True)
+                if inv:
+                    inv.message_post(body=msg)
+            return True
+
+        # 2. Confirmed PAID — strictly ONLY status == 'paid'
+        if status == "paid":
+            ok = self._process_mollie_payment_success(
+                payment_id,
+                amount_value,
+                tx=tx,
+                mollie_method_code=mollie_method_code,
+                paid_at=paid_at,
+            )
+            if not ok:
+                raise UserError(_(
+                    "Failed to post Mollie payment %s for order %s.", payment_id, self.name
+                ))
+
+            is_latest = (not self.last_payment_id) or (self.last_payment_id == payment_id)
+            if is_latest:
+                self.sudo().write({
+                    "mollie_last_payment_status": "paid",
+                    "mollie_last_payment_paid": True,
+                    "mollie_last_payment_amount": amount_value,
+                    "mollie_last_payment_paid_at": paid_at or self.mollie_last_payment_paid_at or now,
+                    "mollie_last_payment_checked_at": now,
+                    "mollie_last_payment_unpaid_since": False,
+                })
+
+            if is_latest and old_status in MOLLIE_PENDING_STATUSES:
+                invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True)
+                inv_name = invoice.name if invoice else "Invoice"
+                self.message_post(
+                    body=f"✅ Mollie payment {payment_id} has cleared. {inv_name} is now paid."
+                )
+            return True
+
+        # 3. Terminal failures: failed / canceled / expired
+        if status in ("failed", "canceled", "expired"):
+            return self._mollie_handle_payment_failure(
+                payment_id,
+                status,
+                tx=tx,
+                amount_value=amount_value,
+            )
+
+        # 4. Pending / open / authorized — keep transaction pending and invoice OPEN
+        if status in MOLLIE_PENDING_STATUSES:
+            self._process_mollie_payment_pending(
+                payment_id,
+                status,
+                amount_value,
+                tx=tx,
+                mollie_method_code=mollie_method_code,
+            )
+            if (not self.last_payment_id) or (self.last_payment_id == payment_id):
+                self.sudo().write({
+                    "mollie_last_payment_status": status,
+                    "mollie_last_payment_paid": False,
+                    "mollie_last_payment_amount": amount_value,
+                    "mollie_last_payment_checked_at": now,
+                })
+            return True
+
+        # 5. Any other unknown status — record timestamp only
+        if (not self.last_payment_id) or (self.last_payment_id == payment_id):
+            self.sudo().write({
+                "mollie_last_payment_status": status,
+                "mollie_last_payment_checked_at": now,
+            })
+        if tx:
+            tx.sudo().write({"mollie_last_checked_at": now})
+        return True
+
+    def _mollie_fetch_and_sync_payment(self, payment_id, tx=None, raise_on_error=False):
+        """
+        Fetch GET /v2/payments/{payment_id} from Mollie using the order's company-scoped
+        provider and apply the response via _mollie_sync_payment_data().
+        Runs inside a savepoint so a reversal failure rolls back cleanly without updating
+        mollie_last_payment_status, logs the failure in chatter, and allows future retries.
+        """
+        self.ensure_one()
+        if not payment_id:
             return False
 
+        company = (tx.company_id if tx else False) or self.company_id
+        mollie_provider = self._get_mollie_provider(company=company)
+        api_key = getattr(mollie_provider, "mollie_api_key", False)
+        if not api_key:
+            _logger.warning(
+                "❌ Mollie API key missing for order %s (Company: %s)", self.name, company.name
+            )
+            return False
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        resp = self._mollie_api_request(
+            method="GET",
+            url=f"https://api.mollie.com/v2/payments/{payment_id}",
+            headers=headers,
+            timeout=15,
+            max_retries=3,
+        )
+        if resp is None or resp.status_code != 200:
+            text = resp.text if resp is not None else "No response"
+            status_code = resp.status_code if resp is not None else "N/A"
+            _logger.warning(
+                "⚠️ Mollie status fetch failed for %s (Status %s): %s", payment_id, status_code, text
+            )
+            return False
+
+        data = resp.json() if resp.content else {}
+        try:
+            with self.env.cr.savepoint():
+                return self._mollie_sync_payment_data(payment_id, data, tx=tx, headers=headers)
+        except Exception as err:
+            _logger.exception(
+                "❌ Failed to sync Mollie payment %s for order %s (status NOT updated so it will retry): %s",
+                payment_id, self.name, err,
+            )
+            # Log failure in chatter outside the rolled-back savepoint so Finance/Ops sees it
+            err_marker = f"Mollie payment {payment_id}"
+            recent_msgs = self.message_ids[:3]
+            already_logged = any(
+                err_marker in str(m.body or "") and "reversal failed" in str(m.body or "").lower()
+                for m in recent_msgs
+            )
+            if not already_logged:
+                self.message_post(
+                    body=(
+                        f"⚠️ Mollie status sync / payment reversal failed for {payment_id}: {err}\n"
+                        f"Status was NOT updated so the next cron run will retry automatically."
+                    )
+                )
+            if raise_on_error:
+                raise
+            return False
+
+    # -------------------------------------------------------------------------
+    # Manual + Cron Refresh Entry Points
+    # -------------------------------------------------------------------------
+    def action_refresh_last_mollie_payment_status(self):
+        """Refresh the last Mollie payment status for each order in self."""
+        for order in self:
+            if not order.last_payment_id:
+                continue
+            order._mollie_fetch_and_sync_payment(order.last_payment_id)
 
     @api.model
     def cron_refresh_mollie_last_payment_status(self):
-        orders = self.search(self._mollie_subscription_status_refresh_domain())
-        if orders:
-            orders.action_refresh_last_mollie_payment_status()
+        """
+        Cron 105 ('Mollie: Refresh Last Payment Status'):
+        1. Fast polling (every run / 5 min): non-terminal payments (open / pending / authorized).
+        2. Chargeback polling (at most once per 24h for 60 days after payment):
+           - Paid Mollie renewal payment.transaction records (covers historical renewals too),
+           - Legacy paid sale.order renewals without a payment.transaction.
+        """
+        now = fields.Datetime.now()
+        processed_payment_ids = set()
+
+        # 1. Fast polling for pending / non-terminal renewals
+        pending_orders = self.search(self._mollie_subscription_status_refresh_domain())
+        for order in pending_orders:
+            pid = order.last_payment_id
+            if not pid or pid in processed_payment_ids:
+                continue
+            processed_payment_ids.add(pid)
+            order._mollie_fetch_and_sync_payment(pid)
+
+        # 2a. Daily chargeback check on paid renewal payment.transactions within 60-day window
+        paid_txs = self.env["payment.transaction"].sudo().search(
+            self._mollie_paid_tx_chargeback_domain(now=now)
+        )
+        for tx in paid_txs:
+            pid = tx.provider_reference
+            order = tx.mollie_subscription_order_id
+            if not pid or not order or pid in processed_payment_ids:
+                continue
+            processed_payment_ids.add(pid)
+            order._mollie_fetch_and_sync_payment(pid, tx=tx)
+
+        # 2b. Daily chargeback check on legacy paid sale.order renewals (pre-tx upgrade) within 60-day window
+        legacy_paid_orders = self.search(self._mollie_legacy_paid_order_chargeback_domain(now=now))
+        for order in legacy_paid_orders:
+            pid = order.last_payment_id
+            if not pid or pid in processed_payment_ids:
+                continue
+            processed_payment_ids.add(pid)
+            order._mollie_fetch_and_sync_payment(pid)
+
         return True

@@ -15,3 +15,14 @@ class ResConfigSettings(models.TransientModel):
             "process subscriptions belonging to this company. Other companies are unaffected."
         ),
     )
+
+    mollie_auto_pause_on_failure = fields.Boolean(
+        string="Pause subscription on Mollie payment failure",
+        config_parameter='mollie_recurring_payments.auto_pause_on_failure',
+        default=False,
+        help=(
+            "When enabled, automatically set subscription_state to '4_paused' and log a chatter "
+            "note when a Mollie renewal payment fails, is canceled, expires, or is fully charged back. "
+            "Leave disabled if an existing Odoo Automated Action already pauses subscriptions."
+        ),
+    )

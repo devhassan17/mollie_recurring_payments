@@ -6,9 +6,9 @@
         <field name="arch" type="xml">
             <list string="Mollie Subscription Renewals"
                   default_order="next_invoice_date asc"
-                  decoration-success="mollie_last_payment_paid"
-                  decoration-danger="mollie_last_payment_status in ('failed','canceled','expired')"
-                  decoration-warning="mollie_last_payment_status in ('open','pending','authorized')">
+                  decoration-success="mollie_last_payment_paid and not mollie_partial_chargeback"
+                  decoration-danger="mollie_last_payment_status in ('failed','canceled','expired','charged_back')"
+                  decoration-warning="mollie_last_payment_status in ('open','pending','authorized') or mollie_partial_chargeback">
 
                 <field name="name" string="Subscription"/>
                 <field name="partner_id"/>
@@ -18,6 +18,7 @@
                 <field name="last_payment_id" string="Last Mollie Payment"/>
                 <field name="mollie_last_payment_status" string="Mollie Status"/>
                 <field name="mollie_last_payment_paid" string="Paid"/>
+                <field name="mollie_partial_chargeback" string="Partial Chargeback" optional="hide"/>
                 <field name="mollie_last_payment_checked_at" string="Last Checked"/>
             </list>
         </field>

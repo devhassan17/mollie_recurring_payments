@@ -1,6 +1,6 @@
 {
     'name': 'Mollie Subscription Renewals Dashboard & Recurring Payments',
-    'version': '18.0.6.6.0',
+    'version': '18.0.7.0.0',
     'category': 'Payment',
     'author': 'Managemyweb.co',
     'website': 'https://managemyweb.co',
@@ -20,7 +20,7 @@ Key Features:
 """,
     'depends': [
         'base', 'contacts', 'sale', 'sale_management',
-        'website_sale', 'payment_mollie', 'sale_subscription' , "marketing_automation" , "account",
+        'website_sale', 'payment_mollie', 'account_payment', 'sale_subscription', 'marketing_automation', 'account',
     ],
     'data': [
         'security/ir.model.access.csv',

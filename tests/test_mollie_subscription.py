@@ -1,4 +1,9 @@
 # -*- coding: utf-8 -*-
+import datetime
+from unittest.mock import MagicMock, patch
+
+from odoo import fields
+from odoo.exceptions import UserError
 from odoo.tests.common import TransactionCase, tagged
 
 
@@ -10,7 +15,7 @@ class TestMollieSubscription(TransactionCase):
         self.company = self.env.company
         self.currency = self.company.currency_id
 
-        # 1. Ensure Pricelist exists for company and currency
+        # 1. Pricelist
         self.pricelist = self.env['product.pricelist'].search([
             ('company_id', 'in', (False, self.company.id)),
             ('currency_id', '=', self.currency.id),
@@ -22,25 +27,24 @@ class TestMollieSubscription(TransactionCase):
                 'company_id': self.company.id,
             })
 
-        # 2. Ensure Partner exists with pricelist and company
+        # 2. Partner
         self.partner = self.env['res.partner'].create({
             'name': 'Test Mollie Customer',
             'email': 'mollie_test_customer@example.com',
             'company_id': self.company.id,
             'property_product_pricelist': self.pricelist.id,
+            'mollie_customer_id': 'cst_test_001',
+            'mollie_mandate_id': 'mdt_test_001',
+            'mollie_mandate_status': 'valid',
         })
 
-        # 3. Ensure Accounts exist (Income and Bank/Liquidity)
-        income_account = self.env['account.account'].search([
+        # 3. Accounts (Income, Rabobank bank, Mollie bank + outstanding account)
+        self.income_account = self.env['account.account'].search([
             ('account_type', 'in', ('income', 'income_other')),
             ('company_id', '=', self.company.id),
         ], limit=1)
-        if not income_account:
-            income_account = self.env['account.account'].search([
-                ('company_id', '=', self.company.id),
-            ], limit=1)
-        if not income_account:
-            income_account = self.env['account.account'].create({
+        if not self.income_account:
+            self.income_account = self.env['account.account'].create({
                 'name': 'Test Product Sales',
                 'code': 'INC_TEST',
                 'account_type': 'income',
@@ -59,44 +63,47 @@ class TestMollieSubscription(TransactionCase):
                 'company_id': self.company.id,
             })
 
-        # 4. Ensure Bank Journal exists with inbound payment method line
-        self.journal = self.env['account.journal'].search([
-            ('type', '=', 'bank'),
+        self.mollie_outstanding_account = self.env['account.account'].search([
+            ('code', '=', '103001'),
             ('company_id', '=', self.company.id),
         ], limit=1)
-        if not self.journal:
-            self.journal = self.env['account.journal'].create({
-                'name': 'Test Bank',
+        if not self.mollie_outstanding_account:
+            self.mollie_outstanding_account = self.env['account.account'].create({
+                'name': 'Mollie Outstanding Receipts',
+                'code': '103001',
+                'account_type': 'asset_current',
+                'reconcile': True,
+                'company_id': self.company.id,
+            })
+
+        # 4. First bank journal (simulates Rabobank id 13 — MUST NOT be used for Mollie)
+        self.rabo_journal = self.env['account.journal'].search([
+            ('type', '=', 'bank'),
+            ('company_id', '=', self.company.id),
+        ], order='sequence asc, id asc', limit=1)
+        if not self.rabo_journal:
+            self.rabo_journal = self.env['account.journal'].create({
+                'name': 'Rabobank Test',
                 'type': 'bank',
-                'code': 'TBANK',
+                'code': 'RABO',
+                'sequence': 1,
                 'company_id': self.company.id,
                 'default_account_id': bank_account.id,
             })
-        elif not self.journal.default_account_id:
-            self.journal.default_account_id = bank_account.id
+        elif not self.rabo_journal.default_account_id:
+            self.rabo_journal.default_account_id = bank_account.id
 
-        if not self.journal.inbound_payment_method_line_ids:
-            inbound_method = self.env['account.payment.method'].search([
-                ('payment_type', '=', 'inbound'),
-                ('code', '=', 'manual'),
-            ], limit=1)
-            if not inbound_method:
-                inbound_method = self.env['account.payment.method'].search([
-                    ('payment_type', '=', 'inbound')
-                ], limit=1)
-            if not inbound_method:
-                inbound_method = self.env['account.payment.method'].create({
-                    'name': 'Manual Inbound',
-                    'code': 'manual',
-                    'payment_type': 'inbound',
-                })
-            self.env['account.payment.method.line'].create({
-                'name': 'Manual',
-                'payment_method_id': inbound_method.id,
-                'journal_id': self.journal.id,
-            })
+        # 5. Dedicated Mollie Payments journal (simulates Journal 17 with TWO inbound lines at same sequence)
+        self.mollie_journal = self.env['account.journal'].create({
+            'name': 'Mollie Payments',
+            'type': 'bank',
+            'code': 'MOLLI',
+            'sequence': 50,
+            'company_id': self.company.id,
+            'default_account_id': bank_account.id,
+        })
 
-        # 5. Ensure Mollie Payment Provider exists
+        # 6. Mollie Payment Provider linked to Mollie Payments journal
         self.mollie_provider = self.env['payment.provider'].search([
             ('code', '=', 'mollie'),
             ('company_id', '=', self.company.id),
@@ -107,9 +114,77 @@ class TestMollieSubscription(TransactionCase):
                 'code': 'mollie',
                 'state': 'test',
                 'company_id': self.company.id,
+                'journal_id': self.mollie_journal.id,
+            })
+        else:
+            self.mollie_provider.write({
+                'state': 'test',
+                'journal_id': self.mollie_journal.id,
+            })
+        if 'mollie_api_key' in self.mollie_provider._fields:
+            self.mollie_provider.mollie_api_key = 'test_mock_api_key_12345'
+
+        # Ensure Manual Payment method line ALSO exists on Mollie journal with SAME sequence (10)
+        # so any naive [:1] lookup would fail this test!
+        manual_method = self.env['account.payment.method'].search([
+            ('payment_type', '=', 'inbound'),
+            ('code', '=', 'manual'),
+        ], limit=1)
+        if not manual_method:
+            manual_method = self.env['account.payment.method'].create({
+                'name': 'Manual Payment',
+                'code': 'manual',
+                'payment_type': 'inbound',
+            })
+        if not self.mollie_journal.inbound_payment_method_line_ids.filtered(lambda l: l.code == 'manual'):
+            self.env['account.payment.method.line'].create({
+                'name': 'Manual Payment',
+                'sequence': 10,
+                'payment_method_id': manual_method.id,
+                'journal_id': self.mollie_journal.id,
             })
 
-        # 6. Ensure Subscription Plan exists (Odoo 17/18 sale_subscription requirement)
+        # Ensure Mollie inbound payment method line exists linked to self.mollie_provider
+        self.mollie_method_line = self.mollie_journal.inbound_payment_method_line_ids.filtered(
+            lambda l: l.payment_provider_id == self.mollie_provider
+        )[:1]
+        if not self.mollie_method_line:
+            mollie_pm = self.env['account.payment.method'].search([
+                ('payment_type', '=', 'inbound'),
+                ('code', '=', 'mollie'),
+            ], limit=1)
+            if not mollie_pm:
+                mollie_pm = self.env['account.payment.method'].create({
+                    'name': 'Mollie',
+                    'code': 'mollie',
+                    'payment_type': 'inbound',
+                })
+            self.mollie_method_line = self.env['account.payment.method.line'].create({
+                'name': 'Mollie',
+                'sequence': 10,
+                'payment_method_id': mollie_pm.id,
+                'journal_id': self.mollie_journal.id,
+                'payment_provider_id': self.mollie_provider.id,
+                'payment_account_id': self.mollie_outstanding_account.id,
+            })
+        else:
+            self.mollie_method_line.write({
+                'sequence': 10,
+                'payment_account_id': self.mollie_outstanding_account.id,
+            })
+
+        # Ensure provider has at least one payment.method
+        if not self.mollie_provider.payment_method_ids:
+            pm = self.env['payment.method'].sudo().search([], limit=1)
+            if pm:
+                self.mollie_provider.payment_method_ids = [(4, pm.id)]
+
+        # Ensure auto-pause defaults to False in tests
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.auto_pause_on_failure', 'False'
+        )
+
+        # 7. Subscription Plan
         self.plan = False
         if 'sale.subscription.plan' in self.env:
             self.plan = self.env['sale.subscription.plan'].search([
@@ -125,30 +200,32 @@ class TestMollieSubscription(TransactionCase):
                     plan_vals['company_id'] = self.company.id
                 self.plan = self.env['sale.subscription.plan'].create(plan_vals)
 
-        # 7. Create Recurring Product
+        # 8. Recurring Product
         product_vals = {
-            'name': 'Subscription Product',
+            'name': 'Subscription Coffee Box',
             'type': 'service',
             'invoice_policy': 'order',
             'list_price': 100.0,
             'taxes_id': [(5, 0, 0)],
         }
-        if income_account and 'property_account_income_id' in self.env['product.product']._fields:
-            product_vals['property_account_income_id'] = income_account.id
+        if self.income_account and 'property_account_income_id' in self.env['product.product']._fields:
+            product_vals['property_account_income_id'] = self.income_account.id
         self.product = self.env['product.product'].create(product_vals)
 
         if 'recurring_invoice' in self.product._fields:
             self.product.recurring_invoice = True
         if 'recurring_invoice' in self.product.product_tmpl_id._fields:
             self.product.product_tmpl_id.recurring_invoice = True
-
         if self.plan:
             if 'plan_id' in self.product._fields:
                 self.product.plan_id = self.plan.id
             if 'plan_id' in self.product.product_tmpl_id._fields:
                 self.product.product_tmpl_id.plan_id = self.plan.id
 
-        # 8. Create and Confirm Sale Order
+        # 9. Create & Confirm Sale Order + Posted Invoice
+        self.sale_order, self.invoice = self._create_order_and_invoice()
+
+    def _create_order_and_invoice(self, price=100.0):
         order_vals = {
             'partner_id': self.partner.id,
             'pricelist_id': self.pricelist.id,
@@ -156,46 +233,387 @@ class TestMollieSubscription(TransactionCase):
             'order_line': [(0, 0, {
                 'product_id': self.product.id,
                 'product_uom_qty': 1.0,
-                'price_unit': 100.0,
+                'price_unit': price,
             })],
         }
         if self.plan and 'plan_id' in self.env['sale.order']._fields:
             order_vals['plan_id'] = self.plan.id
 
-        self.sale_order = self.env['sale.order'].create(order_vals)
-        self.sale_order.action_confirm()
+        order = self.env['sale.order'].create(order_vals)
+        order.action_confirm()
+        if 'subscription_state' in order._fields:
+            order.sudo().write({'subscription_state': '3_progress'})
 
-        # 9. Create and Post Invoice
-        self.invoice = self.sale_order._create_invoices()
-        for line in self.invoice.invoice_line_ids:
-            if not line.account_id and income_account:
-                line.account_id = income_account.id
-        self.invoice.action_post()
+        invoice = order._create_invoices()
+        for line in invoice.invoice_line_ids:
+            if not line.account_id and self.income_account:
+                line.account_id = self.income_account.id
+        invoice.action_post()
+        return order, invoice
 
-    def test_process_mollie_payment_success(self):
-        """Test that _process_mollie_payment_success pays the invoice and handles deduplication"""
+    # -------------------------------------------------------------------------
+    # Test 1: Paid Card / iDEAL renewal posts on Mollie journal (NEVER Rabobank)
+    # -------------------------------------------------------------------------
+    def test_paid_card_ideal_renewal_posts_on_mollie_journal(self):
+        """A renewal paid by card/iDEAL creates a Mollie payment.transaction and posts
+        account.payment on the Mollie journal with the Mollie method line and tr_ + invoice in memo."""
         self.assertEqual(self.invoice.payment_state, 'not_paid')
-
-        payment_id = 'tr_test123'
+        payment_id = 'tr_card_paid_001'
         self.sale_order.last_payment_id = payment_id
 
-        # Call the method
-        res = self.sale_order._process_mollie_payment_success(payment_id, 100.0)
-        self.assertTrue(res, "_process_mollie_payment_success should return True")
+        payload = {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'creditcard',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'paidAt': '2026-12-01T08:00:00+00:00',
+        }
+        res = self.sale_order._mollie_sync_payment_data(payment_id, payload)
+        self.assertTrue(res)
 
-        # Check if invoice is paid or in_payment
+        # Invoice must be paid / in_payment
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertEqual(self.invoice.mollie_payment_id, payment_id)
+
+        # payment.transaction must exist with provider=Mollie & provider_reference=tr_...
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        self.assertTrue(tx, "A payment.transaction must be created for the renewal")
+        self.assertEqual(tx.provider_id, self.mollie_provider)
+        self.assertEqual(tx.state, 'done')
+        self.assertIn(self.invoice, tx.invoice_ids)
+
+        # account.payment must be on Mollie Payments journal + Mollie payment method line (NOT Rabobank / Manual)
+        payment = tx.payment_id
+        self.assertTrue(payment, "Transaction must have created an account.payment")
+        self.assertEqual(payment.journal_id, self.mollie_journal)
+        self.assertNotEqual(payment.journal_id, self.rabo_journal)
+        self.assertEqual(payment.payment_method_line_id, self.mollie_method_line)
+        self.assertEqual(payment.payment_method_line_id.payment_provider_id, self.mollie_provider)
+        self.assertEqual(payment.mollie_payment_id, payment_id)
+
+        # Memo / payment_reference must contain both tr_ id and invoice number
+        memo_val = payment.memo if 'memo' in payment._fields else payment.payment_reference
+        self.assertIn(payment_id, memo_val or '')
+        self.assertIn(self.invoice.name, memo_val or '')
+
+        # Sale order fields updated
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'paid')
+        self.assertTrue(self.sale_order.mollie_last_payment_paid)
+        self.assertFalse(self.sale_order.mollie_last_payment_unpaid_since)
+
+    # -------------------------------------------------------------------------
+    # Test 2: SEPA Direct Debit pending -> stays open -> paid -> posts payment
+    # -------------------------------------------------------------------------
+    def test_sepa_pending_stays_open_until_paid(self):
+        """A SEPA Direct Debit in 'pending' (or 'open'/'authorized') keeps transaction pending
+        and invoice open, then posts the payment only when Mollie reports 'paid'."""
+        payment_id = 'tr_sepa_pending_001'
+        self.sale_order.last_payment_id = payment_id
+
+        pending_payload = {
+            'id': payment_id,
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        }
+        self.sale_order._mollie_sync_payment_data(payment_id, pending_payload)
+
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        self.assertTrue(tx)
+        self.assertEqual(tx.state, 'pending')
+        self.assertFalse(tx.payment_id, "No account.payment should be created while SEPA is pending")
+
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(self.invoice.payment_state, 'not_paid')
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'pending')
+        self.assertFalse(self.sale_order.mollie_last_payment_paid)
+        self.assertFalse(self.sale_order.mollie_last_payment_unpaid_since)
+
+        # Also verify 'authorized' does NOT mark paid
+        auth_payload = dict(pending_payload, status='authorized')
+        self.sale_order._mollie_sync_payment_data(payment_id, auth_payload)
+        self.assertFalse(tx.payment_id)
+        self.assertEqual(self.invoice.payment_state, 'not_paid')
+        self.assertFalse(self.sale_order.mollie_last_payment_paid)
+
+        # Now Mollie reports 'paid'
+        paid_payload = {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'paidAt': '2026-12-04T10:00:00+00:00',
+        }
+        self.sale_order._mollie_sync_payment_data(payment_id, paid_payload)
+
+        tx.invalidate_recordset()
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(tx.state, 'done')
+        self.assertTrue(tx.payment_id)
+        self.assertEqual(tx.payment_id.journal_id, self.mollie_journal)
+        self.assertEqual(tx.payment_id.payment_method_line_id, self.mollie_method_line)
+        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'paid')
+        self.assertTrue(self.sale_order.mollie_last_payment_paid)
+
+    # -------------------------------------------------------------------------
+    # Test 3: Failed SEPA debit + optional Auto-Pause flag
+    # -------------------------------------------------------------------------
+    def test_failed_debit_and_auto_pause_config_flag(self):
+        """Failed debit keeps invoice open, sets failure fields, and pauses only when config flag is enabled."""
+        payment_id = 'tr_sepa_failed_001'
+        self.sale_order.last_payment_id = payment_id
+
+        # Pending first
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        })
+
+        # Transition to failed with auto-pause disabled (default)
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'failed',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        })
+
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        self.assertEqual(tx.state, 'cancel')
+        self.assertEqual(self.invoice.payment_state, 'not_paid')
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'failed')
+        self.assertFalse(self.sale_order.mollie_last_payment_paid)
+        self.assertTrue(self.sale_order.mollie_last_payment_unpaid_since)
+        if 'subscription_state' in self.sale_order._fields:
+            self.assertNotEqual(self.sale_order.subscription_state, '4_paused')
+
+        # Now test with auto-pause ENABLED on a second subscription order
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.auto_pause_on_failure', 'True'
+        )
+        order2, inv2 = self._create_order_and_invoice()
+        pid2 = 'tr_sepa_failed_002'
+        order2.last_payment_id = pid2
+        order2._mollie_sync_payment_data(pid2, {
+            'id': pid2,
+            'status': 'failed',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        })
+        self.assertEqual(order2.mollie_last_payment_status, 'failed')
+        self.assertFalse(order2.mollie_last_payment_paid)
+        self.assertTrue(order2.mollie_last_payment_unpaid_since)
+        if 'subscription_state' in order2._fields:
+            self.assertEqual(order2.subscription_state, '4_paused')
+
+    # -------------------------------------------------------------------------
+    # Test 4: Full chargeback reopens invoice & triggers failure / auto-pause
+    # -------------------------------------------------------------------------
+    def test_full_chargeback_reopens_invoice_and_pauses(self):
+        """A full chargeback on a paid Mollie payment (Mollie v2 keeps status='paid' with
+        amountChargedBack == amount) unreconciles & reverses/cancels the payment, reopens
+        the invoice to not_paid, sets status='charged_back', and pauses if flag enabled."""
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.auto_pause_on_failure', 'True'
+        )
+        payment_id = 'tr_cb_full_001'
+        self.sale_order.last_payment_id = payment_id
+
+        # Step 1: Mark paid
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'paidAt': '2026-11-20T09:00:00+00:00',
+        })
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
         self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
 
-        # Verify a payment exists and is tagged with the mollie payment id
-        payment = self.env['account.payment'].search([('mollie_payment_id', '=', payment_id)], limit=1)
-        self.assertTrue(payment, "A payment with mollie_payment_id should exist")
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        payment = tx.payment_id
+        self.assertTrue(payment)
 
-        # Deduplication check: calling with same payment_id returns True without duplicating
-        res_dup = self.sale_order._process_mollie_payment_success(payment_id, 100.0)
-        self.assertTrue(res_dup, "Calling again with existing payment should return True idempotently")
+        # Step 2: Mollie v2 reports full chargeback (status stays 'paid', amountChargedBack == '100.00')
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'amountChargedBack': {'currency': self.currency.name, 'value': '100.00'},
+            'paidAt': '2026-11-20T09:00:00+00:00',
+        })
 
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        payment.invalidate_recordset()
+        tx.invalidate_recordset()
+
+        # Payment must be cancelled or reversed, and invoice must be reopened
+        self.assertTrue(
+            payment.state == 'cancel' or bool(payment.mollie_reversal_move_id),
+            "Payment must be cancelled or have a reversal journal entry after full chargeback",
+        )
+        self.assertEqual(self.invoice.payment_state, 'not_paid')
+        self.assertAlmostEqual(self.invoice.amount_residual, 100.0, places=2)
+
+        # Transaction & Order status updated
+        self.assertEqual(tx.state, 'cancel')
+        self.assertEqual(tx.mollie_chargeback_status, 'full')
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'charged_back')
+        self.assertFalse(self.sale_order.mollie_last_payment_paid)
+        self.assertTrue(self.sale_order.mollie_last_payment_unpaid_since)
+        if 'subscription_state' in self.sale_order._fields:
+            self.assertEqual(self.sale_order.subscription_state, '4_paused')
+
+    # -------------------------------------------------------------------------
+    # Test 5: Partial chargeback logs & flags for Finance without reopening full invoice
+    # -------------------------------------------------------------------------
+    def test_partial_chargeback_flags_finance_without_reopening(self):
+        """A partial chargeback flags the order & transaction for Finance and leaves the payment posted."""
+        payment_id = 'tr_cb_partial_001'
+        self.sale_order.last_payment_id = payment_id
+
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'creditcard',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'paidAt': '2026-11-20T09:00:00+00:00',
+        })
+        self.invoice.invalidate_recordset(['payment_state'])
+        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'creditcard',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'amountChargedBack': {'currency': self.currency.name, 'value': '25.00'},
+        })
+
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        self.invoice.invalidate_recordset(['payment_state'])
+        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertTrue(self.sale_order.mollie_partial_chargeback)
+        self.assertAlmostEqual(self.sale_order.mollie_charged_back_amount, 25.0, places=2)
+        self.assertEqual(tx.mollie_chargeback_status, 'partial')
+
+    # -------------------------------------------------------------------------
+    # Test 6: Duplicate webhooks / polls are strictly idempotent
+    # -------------------------------------------------------------------------
+    def test_duplicate_webhook_is_idempotent(self):
+        """Calling sync multiple times for the same tr_ id must never create duplicate transactions or payments."""
+        payment_id = 'tr_dup_001'
+        self.sale_order.last_payment_id = payment_id
+
+        paid_payload = {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'ideal',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'paidAt': '2026-12-01T12:00:00+00:00',
+        }
+        self.sale_order._mollie_sync_payment_data(payment_id, paid_payload)
+        self.sale_order._mollie_sync_payment_data(payment_id, paid_payload)
+        self.sale_order._process_mollie_payment_success(payment_id, 100.0)
+
+        txs = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)])
+        payments = self.env['account.payment'].search([('mollie_payment_id', '=', payment_id)])
+        self.assertEqual(len(txs), 1, "Duplicate webhooks must not create duplicate payment.transaction records")
+        self.assertEqual(len(payments), 1, "Duplicate webhooks must not create duplicate account.payment records")
+
+    # -------------------------------------------------------------------------
+    # Test 7: Reversal failure does NOT advance status (allows retry)
+    # -------------------------------------------------------------------------
+    def test_reversal_failure_preserves_status_for_retry(self):
+        """If payment reversal raises an exception, mollie_last_payment_status stays 'paid' so cron retries."""
+        payment_id = 'tr_rev_fail_001'
+        self.sale_order.last_payment_id = payment_id
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        })
+        self.assertEqual(self.sale_order.mollie_last_payment_status, 'paid')
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.content = b'{}'
+        mock_resp.json.return_value = {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'amountChargedBack': {'currency': self.currency.name, 'value': '100.00'},
+        }
+
+        with patch.object(type(self.sale_order), '_mollie_api_request', return_value=mock_resp), \
+             patch.object(type(self.sale_order), '_mollie_reverse_or_cancel_payment', side_effect=UserError("Period locked")):
+            ok = self.sale_order._mollie_fetch_and_sync_payment(payment_id)
+
+        self.assertFalse(ok)
+        self.sale_order.invalidate_recordset()
+        self.assertEqual(
+            self.sale_order.mollie_last_payment_status,
+            'paid',
+            "Status must NOT be updated to charged_back when reversal failed, so future polls retry",
+        )
+
+    # -------------------------------------------------------------------------
+    # Test 8: Cron 105 domains (no endless 5-min polling; 60-day daily chargeback window)
+    # -------------------------------------------------------------------------
+    def test_cron_105_domains_respect_24h_cooldown_and_60d_window(self):
+        """Paid transactions checked recently are excluded; paid transactions unchecked for >24h
+        within 60 days are included; paid transactions older than 60 days are excluded."""
+        payment_id = 'tr_cron_domain_001'
+        self.sale_order.last_payment_id = payment_id
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'ideal',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+        })
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        now = fields.Datetime.now()
+
+        # Just checked -> must NOT appear in fast poll or 24h chargeback poll
+        fast_orders = self.env['sale.order'].search(self.env['sale.order']._mollie_subscription_status_refresh_domain())
+        self.assertNotIn(self.sale_order, fast_orders)
+
+        cb_txs_now = self.env['payment.transaction'].search(
+            self.env['sale.order']._mollie_paid_tx_chargeback_domain(now=now)
+        )
+        self.assertNotIn(tx, cb_txs_now)
+
+        # Checked 25 hours ago, paid 10 days ago -> MUST appear in chargeback poll
+        tx.sudo().write({
+            'mollie_paid_at': now - datetime.timedelta(days=10),
+            'mollie_last_checked_at': now - datetime.timedelta(hours=25),
+        })
+        cb_txs_due = self.env['payment.transaction'].search(
+            self.env['sale.order']._mollie_paid_tx_chargeback_domain(now=now)
+        )
+        self.assertIn(tx, cb_txs_due)
+
+        # Paid 65 days ago -> outside 60-day window -> MUST NOT appear
+        tx.sudo().write({
+            'mollie_paid_at': now - datetime.timedelta(days=65),
+            'mollie_last_checked_at': now - datetime.timedelta(hours=25),
+        })
+        cb_txs_expired = self.env['payment.transaction'].search(
+            self.env['sale.order']._mollie_paid_tx_chargeback_domain(now=now)
+        )
+        self.assertNotIn(tx, cb_txs_expired)
+
+    # -------------------------------------------------------------------------
+    # Test 9: Safety guards & webhook URL builder
+    # -------------------------------------------------------------------------
     def test_is_subscription_charge_blocked(self):
-        """Test subscription safety checks preventing churned/paused orders from charging"""
+        """Test subscription safety checks preventing churned/paused orders from charging."""
         self.assertFalse(self.sale_order._is_subscription_charge_blocked())
 
         if 'is_paused' in self.sale_order._fields:
@@ -204,11 +622,22 @@ class TestMollieSubscription(TransactionCase):
             self.sale_order.is_paused = False
 
         if 'subscription_state' in self.sale_order._fields:
-            self.sale_order.subscription_state = 'churn'
+            self.sale_order.subscription_state = '4_paused'
+            self.assertTrue(self.sale_order._is_subscription_charge_blocked())
+            self.sale_order.subscription_state = '6_churn'
             self.assertTrue(self.sale_order._is_subscription_charge_blocked())
 
-    def test_mollie_subscription_base_domain(self):
-        """Test that _mollie_subscription_base_domain generates a valid search domain"""
+    def test_mollie_subscription_base_domain_and_webhook_url(self):
+        """Test base domain and public vs localhost webhookUrl building."""
         domain = self.env['sale.order']._mollie_subscription_base_domain()
         self.assertIsInstance(domain, list)
         self.assertIn(('partner_id.mollie_mandate_status', '=', 'valid'), domain)
+
+        ICP = self.env['ir.config_parameter'].sudo()
+        ICP.set_param('web.base.url', 'https://staging.moyeecoffee.com/')
+        self.assertEqual(
+            self.sale_order._get_mollie_webhook_url(),
+            'https://staging.moyeecoffee.com/mollie/subscription/webhook',
+        )
+        ICP.set_param('web.base.url', 'http://localhost:8069')
+        self.assertFalse(self.sale_order._get_mollie_webhook_url())

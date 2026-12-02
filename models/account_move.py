@@ -5,6 +5,14 @@ from odoo import models, fields, api
 class AccountMove(models.Model):
     _inherit = "account.move"
 
+    mollie_payment_id = fields.Char(
+        string="Mollie Payment ID",
+        index=True,
+        copy=False,
+        readonly=True,
+        help="Mollie payment ID (tr_...) initiated for this specific renewal invoice.",
+    )
+
     mollie_last_payment_status = fields.Char(
         string="Mollie Last Payment Status",
         compute="_compute_mollie_from_so",

@@ -19,6 +19,9 @@
                             <field name="mollie_last_payment_amount" readonly="1"/>
                             <field name="mollie_last_payment_paid_at" readonly="1"/>
                             <field name="mollie_last_payment_checked_at" readonly="1"/>
+                            <field name="mollie_last_payment_unpaid_since" readonly="1" invisible="not mollie_last_payment_unpaid_since"/>
+                            <field name="mollie_partial_chargeback" readonly="1" invisible="not mollie_partial_chargeback"/>
+                            <field name="mollie_charged_back_amount" readonly="1" invisible="not mollie_charged_back_amount"/>
                             <button name="action_refresh_last_mollie_payment_status"
                                     type="object"
                                     string="Refresh Mollie Status"

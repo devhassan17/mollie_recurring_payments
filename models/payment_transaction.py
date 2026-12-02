@@ -1,11 +1,118 @@
 import requests
 import logging
-from odoo import _, models
+from odoo import _, fields, models
+from odoo.exceptions import UserError
 
 _logger = logging.getLogger(__name__)
 
+
 class PaymentTransaction(models.Model):
     _inherit = 'payment.transaction'
+
+    mollie_subscription_order_id = fields.Many2one(
+        'sale.order',
+        string="Mollie Subscription Order",
+        index=True,
+        copy=False,
+        readonly=True,
+        help="Subscription sale order for which this Mollie recurring renewal transaction was created.",
+    )
+    mollie_chargeback_status = fields.Selection(
+        [
+            ('none', 'None'),
+            ('partial', 'Partial Chargeback'),
+            ('full', 'Full Chargeback'),
+        ],
+        string="Mollie Chargeback Status",
+        default='none',
+        readonly=True,
+        copy=False,
+        index=True,
+    )
+    mollie_charged_back_amount = fields.Monetary(
+        string="Charged Back Amount",
+        currency_field='currency_id',
+        readonly=True,
+        copy=False,
+    )
+    mollie_paid_at = fields.Datetime(
+        string="Mollie Paid At",
+        readonly=True,
+        copy=False,
+        index=True,
+    )
+    mollie_last_checked_at = fields.Datetime(
+        string="Mollie Last Checked At",
+        readonly=True,
+        copy=False,
+        index=True,
+    )
+
+    def _mollie_build_payment_memo(self):
+        """Build a clear payment memo containing the invoice number(s) and Mollie tr_ ID."""
+        self.ensure_one()
+        inv_names = ", ".join(self.invoice_ids.filtered(lambda m: m.name and m.name != '/').mapped('name'))
+        parts = [p for p in (inv_names, self.provider_reference) if p]
+        return " - ".join(parts) if parts else (self.reference or self.provider_reference or "")
+
+    def _mollie_get_provider_journal_and_method_line(self):
+        """
+        Resolve the Mollie journal and the exact inbound payment method line whose
+        payment_provider_id matches this transaction's Mollie provider.
+        Never falls back to Manual Payment or arbitrary bank journals.
+        """
+        self.ensure_one()
+        provider = self.provider_id
+        journal = provider.journal_id
+        if not journal:
+            raise UserError(_(
+                "Mollie payment provider '%s' (company '%s') has no Payment Journal configured.",
+                provider.name, provider.company_id.name,
+            ))
+
+        method_lines = journal.inbound_payment_method_line_ids.filtered(
+            lambda l: l.payment_provider_id == provider
+        )
+        if not method_lines:
+            raise UserError(_(
+                "Journal '%s' has no inbound payment method line linked to payment provider '%s'.",
+                journal.display_name, provider.name,
+            ))
+        # Prefer the line whose method code is 'mollie' if multiple somehow exist
+        mollie_line = method_lines.filtered(lambda l: l.code == 'mollie')[:1] or method_lines[:1]
+        return journal, mollie_line
+
+    def _create_payment(self, **extra_create_values):
+        """
+        For Mollie subscription renewal transactions, guarantee that the created account.payment:
+        - Uses the Mollie provider's configured journal (never another bank journal),
+        - Uses the inbound payment method line linked to the Mollie provider (never Manual Payment),
+        - Carries both the invoice number and Mollie tr_... ID in memo / payment_reference,
+        - Stores mollie_payment_id = provider_reference for idempotent lookups.
+        """
+        self.ensure_one()
+        is_mollie_renewal = bool(self.provider_code == 'mollie' and self.mollie_subscription_order_id)
+        if is_mollie_renewal:
+            journal, method_line = self._mollie_get_provider_journal_and_method_line()
+            memo_text = self._mollie_build_payment_memo()
+            payment_fields = self.env['account.payment']._fields
+
+            extra_create_values['journal_id'] = journal.id
+            extra_create_values['payment_method_line_id'] = method_line.id
+            if self.provider_reference and 'mollie_payment_id' in payment_fields:
+                extra_create_values['mollie_payment_id'] = self.provider_reference
+            if memo_text:
+                if 'memo' in payment_fields:
+                    extra_create_values['memo'] = memo_text
+                if 'payment_reference' in payment_fields:
+                    extra_create_values['payment_reference'] = memo_text
+
+        payment = super()._create_payment(**extra_create_values)
+
+        if payment and is_mollie_renewal and self.provider_reference:
+            if 'mollie_payment_id' in payment._fields and payment.mollie_payment_id != self.provider_reference:
+                payment.sudo().write({'mollie_payment_id': self.provider_reference})
+        return payment
 
     def _mollie_prepare_payment_request_payload(self):
         """ Override to prepare Mollie payment request payload with subscription and voucher support. """
