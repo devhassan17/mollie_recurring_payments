@@ -67,7 +67,7 @@ class MollieBacklogReport(models.Model):
     )
     batch_size = fields.Integer(
         string="Batch Size",
-        default=200,
+        default=50,
         required=True,
         help="Maximum number of open inbound payments processed per batch.",
     )
@@ -544,34 +544,80 @@ class MollieBacklogReport(models.Model):
         refunded_amount = round(_parse_val(data.get('amountRefunded')), 2)
         charged_back_amount = round(_parse_val(data.get('amountChargedBack')), 2)
 
-        # Fallback to links if summary fields missing
+        # Fallback to links if summary fields missing — if a link exists and cannot be verified,
+        # never ignore it or allow MARK_PAID/REVERSE; mark MANUAL_REVIEW with is_api_error=True.
         links = data.get('_links') or {}
         headers = api_result.get('headers')
         sale_helper = self.env['sale.order'].sudo()
-        if charged_back_amount <= 0.0 and (links.get('chargebacks') or {}).get('href') and headers:
+        cb_href = (links.get('chargebacks') or {}).get('href')
+        if charged_back_amount <= 0.0 and cb_href:
+            if not headers:
+                base_vals.update({
+                    'mollie_status': mollie_status,
+                    'refunded_amount': refunded_amount,
+                    'charged_back_amount': charged_back_amount,
+                    'proposed_action': 'MANUAL_REVIEW',
+                    'reason': 'Could not verify chargebacks/refunds',
+                    'is_api_error': True,
+                })
+                return base_vals
             try:
                 cb_resp = sale_helper._mollie_api_request(
-                    method='GET', url=links['chargebacks']['href'], headers=headers, timeout=15, max_retries=2,
+                    method='GET', url=cb_href, headers=headers, timeout=15, max_retries=2,
                 )
-                if cb_resp is not None and cb_resp.status_code == 200 and cb_resp.content:
+                if cb_resp is None or cb_resp.status_code != 200:
+                    raise ValueError(f"HTTP {cb_resp.status_code if cb_resp is not None else 'None'}")
+                if cb_resp.content:
                     for cb in (cb_resp.json().get('_embedded') or {}).get('chargebacks') or []:
                         if not cb.get('reversedAt'):
                             charged_back_amount += _parse_val(cb.get('amount'))
                     charged_back_amount = round(charged_back_amount, 2)
-            except Exception:
-                pass
-        if refunded_amount <= 0.0 and (links.get('refunds') or {}).get('href') and headers:
+            except Exception as err:
+                _logger.warning("⚠️ Could not verify Mollie chargebacks link %s: %s", cb_href, err)
+                base_vals.update({
+                    'mollie_status': mollie_status,
+                    'refunded_amount': refunded_amount,
+                    'charged_back_amount': charged_back_amount,
+                    'proposed_action': 'MANUAL_REVIEW',
+                    'reason': 'Could not verify chargebacks/refunds',
+                    'is_api_error': True,
+                })
+                return base_vals
+
+        ref_href = (links.get('refunds') or {}).get('href')
+        if refunded_amount <= 0.0 and ref_href:
+            if not headers:
+                base_vals.update({
+                    'mollie_status': mollie_status,
+                    'refunded_amount': refunded_amount,
+                    'charged_back_amount': charged_back_amount,
+                    'proposed_action': 'MANUAL_REVIEW',
+                    'reason': 'Could not verify chargebacks/refunds',
+                    'is_api_error': True,
+                })
+                return base_vals
             try:
                 ref_resp = sale_helper._mollie_api_request(
-                    method='GET', url=links['refunds']['href'], headers=headers, timeout=15, max_retries=2,
+                    method='GET', url=ref_href, headers=headers, timeout=15, max_retries=2,
                 )
-                if ref_resp is not None and ref_resp.status_code == 200 and ref_resp.content:
+                if ref_resp is None or ref_resp.status_code != 200:
+                    raise ValueError(f"HTTP {ref_resp.status_code if ref_resp is not None else 'None'}")
+                if ref_resp.content:
                     for ref in (ref_resp.json().get('_embedded') or {}).get('refunds') or []:
                         if (ref.get('status') or '').lower() != 'failed':
                             refunded_amount += _parse_val(ref.get('amount'))
                     refunded_amount = round(refunded_amount, 2)
-            except Exception:
-                pass
+            except Exception as err:
+                _logger.warning("⚠️ Could not verify Mollie refunds link %s: %s", ref_href, err)
+                base_vals.update({
+                    'mollie_status': mollie_status,
+                    'refunded_amount': refunded_amount,
+                    'charged_back_amount': charged_back_amount,
+                    'proposed_action': 'MANUAL_REVIEW',
+                    'reason': 'Could not verify chargebacks/refunds',
+                    'is_api_error': True,
+                })
+                return base_vals
 
         base_vals.update({
             'mollie_status': mollie_status,
@@ -776,15 +822,43 @@ class MollieBacklogReport(models.Model):
         })
         return True
 
+    def _select_error_lines_for_retry(self):
+        """
+        Select up to `batch_size` API error lines rotated by `last_retry_at`:
+        never-retried lines first, then oldest-retried lines so permanent errors
+        (such as HTTP 404) cannot block later error lines.
+        """
+        self.ensure_one()
+        Line = self.env['mollie.backlog.report.line'].sudo()
+        base_domain = [
+            ('report_id', '=', self.id),
+            ('is_api_error', '=', True),
+            ('mollie_payment_id', '!=', False),
+        ]
+        never_retried = Line.search(
+            base_domain + [('last_retry_at', '=', False)],
+            order='id asc',
+            limit=self.batch_size,
+        )
+        remaining = self.batch_size - len(never_retried)
+        if remaining <= 0:
+            return never_retried
+        previously_retried = Line.search(
+            base_domain + [('last_retry_at', '!=', False)],
+            order='last_retry_at asc, id asc',
+            limit=remaining,
+        )
+        return never_retried | previously_retried
+
     def action_retry_api_errors(self):
         """
         Re-fetch Mollie status ONLY for lines that previously failed with an API error,
-        without rerunning the full report.
+        rotating by last_retry_at so permanent errors (e.g. HTTP 404) do not block later lines.
         """
         self._check_accounting_manager_access()
         self.ensure_one()
 
-        error_lines = self.line_ids.filtered(lambda l: l.is_api_error and l.mollie_payment_id)[:self.batch_size]
+        error_lines = self._select_error_lines_for_retry()
         if not error_lines:
             return True
 
@@ -792,6 +866,7 @@ class MollieBacklogReport(models.Model):
         if not api_key:
             return False
 
+        retry_now = fields.Datetime.now()
         mollie_ids = set(error_lines.mapped('mollie_payment_id'))
         duplicate_ids = self._find_duplicate_mollie_ids_across_db(mollie_ids)
         api_results = self._fetch_mollie_payments_for_ids(mollie_ids, api_key)
@@ -799,6 +874,7 @@ class MollieBacklogReport(models.Model):
         for line in error_lines:
             pay = line.payment_id
             if not pay or not pay.exists():
+                line.sudo().write({'last_retry_at': retry_now})
                 continue
             mid = line.mollie_payment_id
             api_res = api_results.get(mid, {'ok': False, 'error': 'Mollie API error'})
@@ -815,6 +891,7 @@ class MollieBacklogReport(models.Model):
                 'proposed_action': new_vals['proposed_action'],
                 'reason': new_vals['reason'],
                 'is_api_error': new_vals['is_api_error'],
+                'last_retry_at': retry_now,
             })
 
         self.write({'last_error_message': False})
@@ -1047,3 +1124,4 @@ class MollieBacklogReportLine(models.Model):
     )
     reason = fields.Char(string="Reason", readonly=True)
     is_api_error = fields.Boolean(string="API Error", default=False, readonly=True, index=True)
+    last_retry_at = fields.Datetime(string="Last Retry At", readonly=True, copy=False, index=True)

@@ -1615,3 +1615,248 @@ class TestMollieSubscription(TransactionCase):
             pay.invalidate_recordset()
             self.assertEqual(pay.state, 'in_process')
             self.assertFalse(pay.mollie_reversal_move_id)
+
+    # -------------------------------------------------------------------------
+    # Test 16: Chargebacks/refunds link failures & error retry rotation
+    # -------------------------------------------------------------------------
+    def test_backlog_chargeback_refund_link_failures_never_mark_paid_or_reverse(self):
+        """If _links.chargebacks or _links.refunds fails (raises, returns None, or non-200),
+        _classify_payment_against_mollie must return MANUAL_REVIEW, is_api_error=True,
+        reason='Could not verify chargebacks/refunds', never MARK_PAID or REVERSE."""
+        self.mollie_journal.default_account_id = self.bank_account.id
+        pay = self.env['account.payment'].sudo().create({
+            'payment_type': 'inbound',
+            'partner_type': 'customer',
+            'partner_id': self.partner.id,
+            'company_id': self.company.id,
+            'amount': 100.0,
+            'currency_id': self.currency.id,
+            'journal_id': self.mollie_journal.id,
+            'payment_method_line_id': self.mollie_method_line.id,
+        })
+        pay.action_post()
+        Report = self.env['mollie.backlog.report']
+        headers = {'Authorization': 'Bearer test_mock_api_key_12345'}
+
+        # 1) paid + chargebacks link returns HTTP 500 -> MANUAL_REVIEW + is_api_error (never MARK_PAID)
+        cb_api_res = {
+            'ok': True,
+            'headers': headers,
+            'data': {
+                'id': 'tr_link_cb_500',
+                'status': 'paid',
+                'amount': {'currency': self.currency.name, 'value': '100.00'},
+                '_links': {'chargebacks': {'href': 'https://api.mollie.com/v2/payments/tr_link_cb_500/chargebacks'}},
+            },
+        }
+        resp_500 = MagicMock()
+        resp_500.status_code = 500
+        with patch.object(type(self.sale_order), '_mollie_api_request', return_value=resp_500):
+            vals = Report._classify_payment_against_mollie(pay, 'tr_link_cb_500', cb_api_res)
+        self.assertEqual(vals['proposed_action'], 'MANUAL_REVIEW')
+        self.assertTrue(vals['is_api_error'])
+        self.assertEqual(vals['reason'], 'Could not verify chargebacks/refunds')
+
+        # 2) paid + chargebacks link returns None -> MANUAL_REVIEW + is_api_error
+        with patch.object(type(self.sale_order), '_mollie_api_request', return_value=None):
+            vals = Report._classify_payment_against_mollie(pay, 'tr_link_cb_500', cb_api_res)
+        self.assertEqual(vals['proposed_action'], 'MANUAL_REVIEW')
+        self.assertTrue(vals['is_api_error'])
+        self.assertEqual(vals['reason'], 'Could not verify chargebacks/refunds')
+
+        # 3) paid + chargebacks link raises -> MANUAL_REVIEW + is_api_error
+        with patch.object(type(self.sale_order), '_mollie_api_request', side_effect=ConnectionError("timeout")):
+            vals = Report._classify_payment_against_mollie(pay, 'tr_link_cb_500', cb_api_res)
+        self.assertEqual(vals['proposed_action'], 'MANUAL_REVIEW')
+        self.assertTrue(vals['is_api_error'])
+        self.assertEqual(vals['reason'], 'Could not verify chargebacks/refunds')
+
+        # 4) failed + refunds link returns HTTP 503 -> MANUAL_REVIEW + is_api_error (never REVERSE)
+        ref_api_res = {
+            'ok': True,
+            'headers': headers,
+            'data': {
+                'id': 'tr_link_ref_503',
+                'status': 'failed',
+                'amount': {'currency': self.currency.name, 'value': '100.00'},
+                '_links': {'refunds': {'href': 'https://api.mollie.com/v2/payments/tr_link_ref_503/refunds'}},
+            },
+        }
+        resp_503 = MagicMock()
+        resp_503.status_code = 503
+        with patch.object(type(self.sale_order), '_mollie_api_request', return_value=resp_503):
+            vals = Report._classify_payment_against_mollie(pay, 'tr_link_ref_503', ref_api_res)
+        self.assertEqual(vals['proposed_action'], 'MANUAL_REVIEW')
+        self.assertTrue(vals['is_api_error'])
+        self.assertEqual(vals['reason'], 'Could not verify chargebacks/refunds')
+
+    def test_webshop_check_link_failure_preserves_checked_at_and_signature(self):
+        """If _links.chargebacks or _links.refunds fails during webshop check (non-200, None, or raises),
+        treat the check as failed: do NOT update mollie_last_checked_at or mollie_webshop_alert_signature,
+        and update ONLY mollie_last_check_attempt_at so it is retried."""
+        Tx = self.env['payment.transaction'].sudo()
+        pm = self.mollie_provider.payment_method_ids[:1] or self.env['payment.method'].sudo().search([], limit=1)
+        now = fields.Datetime.now()
+        _o1, inv1 = self._create_order_and_invoice()
+        _o2, inv2 = self._create_order_and_invoice()
+
+        def _make_tx(ref, pid, inv):
+            tx = Tx.with_company(self.company).create({
+                'provider_id': self.mollie_provider.id,
+                'payment_method_id': pm.id,
+                'reference': ref,
+                'provider_reference': pid,
+                'amount': 100.0,
+                'currency_id': self.currency.id,
+                'partner_id': self.partner.id,
+                'operation': 'online_redirect',
+                'invoice_ids': [(6, 0, inv.ids)],
+                'mollie_paid_at': now - datetime.timedelta(days=2),
+            })
+            tx._set_done()
+            return tx
+
+        tx_cb_err = _make_tx('WEB-CB-ERR-01', 'tr_web_cb_err_01', inv1)
+        tx_ref_err = _make_tx('WEB-REF-ERR-01', 'tr_web_ref_err_01', inv2)
+        test_ids = [tx_cb_err.id, tx_ref_err.id]
+
+        orig_domain_fn = type(Tx)._mollie_webshop_check_domain
+
+        def _scoped_domain(model_self, now=None):
+            return orig_domain_fn(model_self, now=now) + [('id', 'in', test_ids)]
+
+        def _fake_api(model_self, method, url, **kwargs):
+            if url.endswith('/chargebacks'):
+                resp = MagicMock()
+                resp.status_code = 502
+                resp.text = 'Bad gateway'
+                return resp
+            if url.endswith('/refunds'):
+                return None
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.content = b'{}'
+            if 'tr_web_cb_err_01' in url:
+                resp.json.return_value = {
+                    'id': 'tr_web_cb_err_01',
+                    'status': 'paid',
+                    'amount': {'currency': self.currency.name, 'value': '100.00'},
+                    '_links': {'chargebacks': {'href': 'https://api.mollie.com/v2/payments/tr_web_cb_err_01/chargebacks'}},
+                }
+            else:
+                resp.json.return_value = {
+                    'id': 'tr_web_ref_err_01',
+                    'status': 'paid',
+                    'amount': {'currency': self.currency.name, 'value': '100.00'},
+                    '_links': {'refunds': {'href': 'https://api.mollie.com/v2/payments/tr_web_ref_err_01/refunds'}},
+                }
+            return resp
+
+        with patch.object(type(Tx), '_mollie_webshop_check_domain', _scoped_domain), \
+             patch.object(type(self.sale_order), '_mollie_api_request', _fake_api):
+            Tx.cron_check_mollie_webshop_payments(batch_limit=10)
+
+        for tx, inv in ((tx_cb_err, inv1), (tx_ref_err, inv2)):
+            tx.invalidate_recordset()
+            self.assertFalse(tx.mollie_last_checked_at, "mollie_last_checked_at must NOT be updated on link failure")
+            self.assertFalse(tx.mollie_webshop_alert_signature, "Alert signature must NOT be updated on link failure")
+            self.assertTrue(tx.mollie_last_check_attempt_at, "mollie_last_check_attempt_at MUST be updated for retry rotation")
+            acts = self.env['mail.activity'].search([('res_model', '=', 'account.move'), ('res_id', '=', inv.id)])
+            self.assertEqual(len(acts), 0)
+
+    def test_backlog_retry_api_errors_rotates_by_last_retry_at_and_default_batch_50(self):
+        """Default batch_size must be 50, and action_retry_api_errors must rotate by last_retry_at
+        so permanent errors (e.g. HTTP 404) do not block later error lines."""
+        self.mollie_journal.default_account_id = self.bank_account.id
+        Report = self.env['mollie.backlog.report']
+
+        default_report = Report.create({
+            'name': 'Default Batch Size Check',
+            'company_id': self.company.id,
+            'journal_ids': [(6, 0, [self.mollie_journal.id])],
+        })
+        self.assertEqual(default_report.batch_size, 50)
+
+        def _make_pay(mid):
+            p = self.env['account.payment'].sudo().create({
+                'payment_type': 'inbound',
+                'partner_type': 'customer',
+                'partner_id': self.partner.id,
+                'company_id': self.company.id,
+                'amount': 25.0,
+                'currency_id': self.currency.id,
+                'journal_id': self.mollie_journal.id,
+                'payment_method_line_id': self.mollie_method_line.id,
+            })
+            p.action_post()
+            p.sudo().write({'mollie_payment_id': mid})
+            return p
+
+        p_404 = _make_pay('tr_retry_perm_404')
+        p_ok = _make_pay('tr_retry_later_ok')
+
+        report = Report.create({
+            'name': 'Retry Rotation Test',
+            'company_id': self.company.id,
+            'journal_ids': [(6, 0, [self.mollie_journal.id])],
+            'batch_size': 1,
+        })
+        line_404 = self.env['mollie.backlog.report.line'].sudo().create({
+            'report_id': report.id,
+            'payment_id': p_404.id,
+            'payment_name': p_404.name,
+            'payment_date': p_404.date,
+            'journal_id': self.mollie_journal.id,
+            'amount': 25.0,
+            'currency_id': self.currency.id,
+            'mollie_payment_id': 'tr_retry_perm_404',
+            'proposed_action': 'MANUAL_REVIEW',
+            'reason': 'Mollie API error (HTTP 404)',
+            'is_api_error': True,
+        })
+        line_ok = self.env['mollie.backlog.report.line'].sudo().create({
+            'report_id': report.id,
+            'payment_id': p_ok.id,
+            'payment_name': p_ok.name,
+            'payment_date': p_ok.date,
+            'journal_id': self.mollie_journal.id,
+            'amount': 25.0,
+            'currency_id': self.currency.id,
+            'mollie_payment_id': 'tr_retry_later_ok',
+            'proposed_action': 'MANUAL_REVIEW',
+            'reason': 'Mollie API error (HTTP 503)',
+            'is_api_error': True,
+        })
+
+        def _fake_retry_api(model_self, method, url, **kwargs):
+            resp = MagicMock()
+            if 'tr_retry_perm_404' in url:
+                resp.status_code = 404
+                resp.content = b'Not found'
+                return resp
+            resp.status_code = 200
+            resp.content = b'{}'
+            resp.json.return_value = {
+                'id': 'tr_retry_later_ok',
+                'status': 'paid',
+                'amount': {'currency': self.currency.name, 'value': '25.00'},
+            }
+            return resp
+
+        # Retry batch 1 (batch_size=1): picks line_404 (still 404 -> last_retry_at set, stays is_api_error=True)
+        with patch.object(type(self.sale_order), '_mollie_api_request', _fake_retry_api):
+            report.action_retry_api_errors()
+        line_404.invalidate_recordset()
+        line_ok.invalidate_recordset()
+        self.assertTrue(line_404.is_api_error)
+        self.assertTrue(line_404.last_retry_at)
+        self.assertTrue(line_ok.is_api_error)
+        self.assertFalse(line_ok.last_retry_at)
+
+        # Retry batch 2 (batch_size=1): must rotate past permanent 404 and pick line_ok!
+        with patch.object(type(self.sale_order), '_mollie_api_request', _fake_retry_api):
+            report.action_retry_api_errors()
+        line_ok.invalidate_recordset()
+        self.assertFalse(line_ok.is_api_error)
+        self.assertEqual(line_ok.proposed_action, 'MARK_PAID')
+        self.assertTrue(line_ok.last_retry_at)

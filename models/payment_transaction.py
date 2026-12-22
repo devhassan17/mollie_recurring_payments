@@ -337,32 +337,40 @@ class PaymentTransaction(models.Model):
 
         links = data.get('_links') or {}
         cb_href = (links.get('chargebacks') or {}).get('href')
-        if charged_back_amount <= 0.0 and cb_href and headers:
-            try:
-                cb_resp = sale_helper._mollie_api_request(
-                    method='GET', url=cb_href, headers=headers, timeout=15, max_retries=2,
+        if charged_back_amount <= 0.0 and cb_href:
+            if not headers:
+                raise RuntimeError(f"Could not verify webshop chargebacks link {cb_href}: missing headers")
+            cb_resp = sale_helper._mollie_api_request(
+                method='GET', url=cb_href, headers=headers, timeout=15, max_retries=2,
+            )
+            if cb_resp is None or cb_resp.status_code != 200:
+                status_code = cb_resp.status_code if cb_resp is not None else 'None'
+                raise RuntimeError(
+                    f"Could not verify webshop chargebacks link {cb_href} (HTTP {status_code})"
                 )
-                if cb_resp is not None and cb_resp.status_code == 200 and cb_resp.content:
-                    for cb in (cb_resp.json().get('_embedded') or {}).get('chargebacks') or []:
-                        if cb.get('reversedAt'):
-                            continue
-                        charged_back_amount += _parse_val(cb.get('amount'))
-            except Exception as err:
-                _logger.warning("⚠️ Failed to fetch webshop chargebacks link %s: %s", cb_href, err)
+            if cb_resp.content:
+                for cb in (cb_resp.json().get('_embedded') or {}).get('chargebacks') or []:
+                    if cb.get('reversedAt'):
+                        continue
+                    charged_back_amount += _parse_val(cb.get('amount'))
 
         ref_href = (links.get('refunds') or {}).get('href')
-        if refunded_amount <= 0.0 and ref_href and headers:
-            try:
-                ref_resp = sale_helper._mollie_api_request(
-                    method='GET', url=ref_href, headers=headers, timeout=15, max_retries=2,
+        if refunded_amount <= 0.0 and ref_href:
+            if not headers:
+                raise RuntimeError(f"Could not verify webshop refunds link {ref_href}: missing headers")
+            ref_resp = sale_helper._mollie_api_request(
+                method='GET', url=ref_href, headers=headers, timeout=15, max_retries=2,
+            )
+            if ref_resp is None or ref_resp.status_code != 200:
+                status_code = ref_resp.status_code if ref_resp is not None else 'None'
+                raise RuntimeError(
+                    f"Could not verify webshop refunds link {ref_href} (HTTP {status_code})"
                 )
-                if ref_resp is not None and ref_resp.status_code == 200 and ref_resp.content:
-                    for ref in (ref_resp.json().get('_embedded') or {}).get('refunds') or []:
-                        if (ref.get('status') or '').lower() == 'failed':
-                            continue
-                        refunded_amount += _parse_val(ref.get('amount'))
-            except Exception as err:
-                _logger.warning("⚠️ Failed to fetch webshop refunds link %s: %s", ref_href, err)
+            if ref_resp.content:
+                for ref in (ref_resp.json().get('_embedded') or {}).get('refunds') or []:
+                    if (ref.get('status') or '').lower() == 'failed':
+                        continue
+                    refunded_amount += _parse_val(ref.get('amount'))
 
         return status, round(refunded_amount, 2), round(charged_back_amount, 2)
 
