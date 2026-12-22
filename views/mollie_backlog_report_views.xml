@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- List view -->
+    <record id="view_mollie_backlog_report_list" model="ir.ui.view">
+        <field name="name">mollie.backlog.report.list</field>
+        <field name="model">mollie.backlog.report</field>
+        <field name="arch" type="xml">
+            <list string="Mollie Backlog Dry-Run Reports">
+                <field name="name"/>
+                <field name="company_id"/>
+                <field name="journal_ids" widget="many2many_tags"/>
+                <field name="state" widget="badge"
+                       decoration-info="state == 'in_progress'"
+                       decoration-success="state == 'done'"/>
+                <field name="total_matching_payments"/>
+                <field name="processed_count"/>
+                <field name="api_error_count"/>
+                <field name="create_date"/>
+            </list>
+        </field>
+    </record>
+
+    <!-- Form view -->
+    <record id="view_mollie_backlog_report_form" model="ir.ui.view">
+        <field name="name">mollie.backlog.report.form</field>
+        <field name="model">mollie.backlog.report</field>
+        <field name="arch" type="xml">
+            <form string="Mollie Backlog Dry-Run Report">
+                <header>
+                    <button name="action_check_id_coverage"
+                            string="Check ID Coverage (No API)"
+                            type="object"
+                            class="btn-secondary"/>
+                    <button name="action_start_or_run_batch"
+                            string="Start / Run Next Batch"
+                            type="object"
+                            class="btn-primary"
+                            invisible="state == 'done'"/>
+                    <button name="action_retry_api_errors"
+                            string="Retry API Errors"
+                            type="object"
+                            class="btn-warning"
+                            invisible="api_error_count == 0"/>
+                    <button name="action_export_csv"
+                            string="Export CSV"
+                            type="object"
+                            class="btn-secondary"
+                            invisible="processed_count == 0"/>
+                    <button name="action_export_summary_csv"
+                            string="Export Summary CSV"
+                            type="object"
+                            class="btn-secondary"
+                            invisible="processed_count == 0"/>
+                    <field name="state" widget="statusbar" statusbar_visible="draft,in_progress,done"/>
+                </header>
+                <sheet>
+                    <div class="alert alert-info" role="alert">
+                        <strong>Dry-Run Only:</strong> This report only reads Odoo payments and calls Mollie
+                        <code>GET /v2/payments/{id}</code>. It never modifies any payment, invoice, or journal entry.
+                        <strong>MARK_PAID</strong> means only that Mollie confirms the payment was paid (Finance must still review).
+                    </div>
+                    <div class="alert alert-danger" role="alert" invisible="not last_error_message">
+                        <strong>Run Stopped / Warning:</strong>
+                        <field name="last_error_message" readonly="1" nolabel="1"/>
+                    </div>
+                    <group>
+                        <group>
+                            <field name="name"/>
+                            <field name="company_id" readonly="state != 'draft'"/>
+                            <field name="journal_ids" widget="many2many_tags" readonly="state != 'draft'"/>
+                            <field name="batch_size"/>
+                        </group>
+                        <group>
+                            <field name="total_matching_payments"/>
+                            <field name="processed_count"/>
+                            <field name="remaining_count"/>
+                            <field name="api_error_count"/>
+                            <field name="last_processed_payment_id"/>
+                            <field name="id_coverage_checked_at"/>
+                        </group>
+                    </group>
+
+                    <notebook>
+                        <page string="Totals Summary">
+                            <field name="summary_html" readonly="1" nolabel="1"/>
+                        </page>
+                        <page string="ID Coverage (No API)">
+                            <field name="id_coverage_summary_html" readonly="1" nolabel="1"/>
+                        </page>
+                        <page string="Report Lines">
+                            <field name="line_ids" readonly="1">
+                                <list decoration-success="proposed_action == 'MARK_PAID'"
+                                      decoration-danger="proposed_action == 'REVERSE'"
+                                      decoration-warning="proposed_action == 'MANUAL_REVIEW'">
+                                    <field name="payment_name"/>
+                                    <field name="payment_date"/>
+                                    <field name="journal_id"/>
+                                    <field name="invoice_names"/>
+                                    <field name="amount"/>
+                                    <field name="currency_id"/>
+                                    <field name="mollie_payment_id"/>
+                                    <field name="id_source"/>
+                                    <field name="mollie_status"/>
+                                    <field name="refunded_amount"/>
+                                    <field name="charged_back_amount"/>
+                                    <field name="proposed_action" widget="badge"
+                                           decoration-success="proposed_action == 'MARK_PAID'"
+                                           decoration-danger="proposed_action == 'REVERSE'"
+                                           decoration-warning="proposed_action == 'MANUAL_REVIEW'"/>
+                                    <field name="reason"/>
+                                    <field name="is_api_error" optional="hide"/>
+                                </list>
+                            </field>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <!-- Action (Accounting Manager only) -->
+    <record id="action_mollie_backlog_report" model="ir.actions.act_window">
+        <field name="name">Backlog Dry-Run Report</field>
+        <field name="res_model">mollie.backlog.report</field>
+        <field name="view_mode">list,form</field>
+        <field name="groups_id" eval="[(6, 0, [ref('account.group_account_manager')])]"/>
+    </record>
+
+</odoo>

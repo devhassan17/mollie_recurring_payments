@@ -64,13 +64,14 @@ This module is designed for Odoo 18 (Enterprise or Community) and requires the f
 
 ## ⚙️ Configuration
 
-### 1. Mollie Provider Configuration
-To link your Odoo instance with Mollie:
+### 1. Mollie Provider & Journal Account Setup
+To link your Odoo instance with Mollie so invoices reach `paid` (instead of stopping at `in_payment`):
 1. Go to **Accounting / Invoicing** ➔ **Configuration** ➔ **Payment Providers**.
-2. Select **Mollie**.
-3. Set the state to **Test Mode** or **Enabled**.
-4. Under the **Credentials** tab, enter your Mollie **API Key**.
-5. Enable **SEPA Direct Debit** and **iDEAL** payment methods in your Mollie Dashboard (SEPA is required for subsequent automated recurring charges).
+2. Select **Mollie**, set the state to **Test Mode** or **Enabled**, enter your Mollie **API Key** under **Credentials**, and link the **Mollie Payments** journal under **Configuration**.
+3. On the **Mollie Payments** journal, ensure the journal's **Default Account** matches the **Outstanding Receipts Account** (`payment_account_id`, e.g. `103001 Mollie Payments`) on the inbound **Mollie** payment method line.
+   * When both point to the same account, Odoo 18 sets `account.payment.is_matched = True` (`state = 'paid'`) and moves reconciled invoices directly to `payment_state = 'paid'`.
+   * The module includes a **read-only setup check** (`payment.provider._mollie_check_journal_account_setup`) that displays a warning banner on **Mollie ➔ Configuration** and logs a warning if either account is empty or they differ. It never modifies journals/accounts or blocks payment processing.
+4. Enable **SEPA Direct Debit** and **iDEAL** payment methods in your Mollie Dashboard (SEPA is required for subsequent automated recurring charges).
 
 ### 2. Subscription Configuration
 1. Go to **Subscriptions** (or Sales) and create subscription products.
@@ -93,16 +94,31 @@ If you accept meal vouchers, eco-cheques, or gift cards:
 
 ## ⏱️ How It Works (Cron & Scheduled Actions)
 
-The module automates recurring billing using Odoo's scheduled actions:
+The module automates recurring billing and monitoring using Odoo's scheduled actions:
 
 1. **Native Subscription Cron (`_cron_recurring_create_invoice`)**:
    * Runs daily to locate subscription sales orders that are due for billing today.
-   * If a valid customer mandate is found, it automatically charges the customer's account using the stored Mollie mandate.
-   * After capturing the payment, it hands control back to Odoo to generate the invoice lines and registers the payment automatically.
-2. **Mollie Status Refresh Cron (`cron_mollie_refresh_last_payment_status`)**:
-   * Runs every **5 minutes**.
-   * Pulls real-time transaction updates for all active, non-terminal payments (like pending SEPA Direct Debits) from Mollie's servers.
-   * Registers payments in Odoo once cleared, or automatically reverses them if they fail or expire.
+   * If a valid customer mandate is found, it charges the customer via Mollie (`sequenceType=recurring`, idempotency key, and `webhookUrl`) and creates a `payment.transaction` on the Mollie journal.
+   * Only confirmed `paid` responses post an `account.payment`; `pending`/`open`/`authorized` SEPA debits stay open until settled.
+2. **Mollie Status Refresh Cron (`cron_refresh_mollie_last_payment_status`)**:
+   * Runs every **5 minutes** for non-terminal renewal payments, and checks paid renewals at most once per **24 hours for 60 days** to detect late chargebacks.
+3. **Daily Customer Mandate Sync (`cron_sync_mollie_customer_mandates`)**:
+   * Runs daily to sync customer IDs and mandate details onto `res.partner`.
+4. **Webshop Payments 60-Day Check (`cron_check_mollie_webshop_payments`) — *shipped `active = False`***:
+   * Runs **hourly** (once enabled) in batches of `100` across non-subscription Mollie transactions in state `done` within 60 days after payment, checking each at most once per 24 hours with HTTP 429 handling and per-transaction savepoints.
+   * Failed API calls do not update `mollie_last_checked_at` and rotate to the back of the retry queue so they never block other transactions.
+   * On any refund, chargeback, or status other than `paid`, creates one Finance `mail.activity` per distinct `(status, refunded amount, charged-back amount)` signature — never reverses automatically and never duplicates activities for unchanged anomalies (while still alerting if a chargeback later occurs after a refund).
+5. **Backlog Dry-Run Report & Optional Resume Cron (`mollie.backlog.report` / `cron_resume_mollie_backlog_reports`)**:
+   * Accessible **only to Accounting Managers** (`account.group_account_manager`) under **Mollie ➔ Backlog Dry-Run Report**.
+   * Strictly **dry-run / read-only**: never changes any payment, invoice, or journal entry, and has no "apply" step.
+   * Supports selecting company and multiple bank journals (both the Mollie journal and older renewals on a Rabobank journal) for open inbound payments (`state = 'in_process'`).
+   * **Check ID Coverage (No API)** inspects all matching payments with zero Mollie calls and shows per-journal ID coverage by source (`payment.mollie_payment_id` → `transaction.provider_reference` → `payment.memo` → single reconciled invoice `mollie_payment_id`, never when >1 invoice is reconciled and never guessing by amount/customer/date).
+   * Runs GET-only Mollie checks in resumable batches (with an optional **inactive** resume cron that advances only explicitly started `in_progress` reports and stops once `done`).
+   * Stops cleanly if `_mollie_get_safe_api_key` blocks the key (never marks payments `MANUAL_REVIEW` due to a blocked key).
+   * Detects duplicate Mollie IDs across all active payments in the entire database (any journal) and flags all duplicates as `MANUAL_REVIEW` (`duplicate Mollie ID`).
+   * Allows retrying API errors in-place via **Retry API Errors** without rerunning the full report.
+   * Exports a strict 12-column detail CSV (`payment, date, journal, invoice, amount, currency, Mollie ID, Mollie status, refunded amount, charged-back amount, proposed action, reason`) and a separate currency-split summary CSV (totals by proposed action and by journal).
+   * **Important:** A `MARK_PAID` result means **only "Mollie confirms it was paid"** — Finance must review the report before taking any accounting action.
 
 ---
 
@@ -110,17 +126,17 @@ The module automates recurring billing using Odoo's scheduled actions:
 
 For a complete look at the underlying architecture, data models, workflows, and technical design decisions (including idempotency controls, rate limiting, and voucher tax rounding corrections), please refer to our detailed technical guide:
 
-👉 **[TECHNICAL_DOCUMENTATION.md](file:///Users/alihassan/Documents/Github/mollie_recurring_payments/TECHNICAL_DOCUMENTATION.md)**
+👉 **[TECHNICAL_DOCUMENTATION.md](TECHNICAL_DOCUMENTATION.md)**
 
 ---
 
 ## 🧪 Running Unit Tests
 
-The module includes comprehensive unit tests in the `/tests` directory to verify the payment and reconciliation processes.
+The module includes unit tests in [`tests/test_mollie_subscription.py`](tests/test_mollie_subscription.py) covering renewal accounting (`paid` vs `in_payment`), setup warnings, SEPA pending/paid/failed transitions, chargebacks, legacy Rabobank protection, live-key guards, webshop monitoring, and the dry-run backlog report.
 
-To run the test suite locally:
+To run the full module test suite on Odoo.sh staging:
 ```bash
-./odoo-bin -c <odoo_config_file> -i mollie_recurring_payments --test-tags=post_install,at_install
+odoo-bin -c /home/odoo/.config/odoo/odoo.conf --test-tags=/mollie_recurring_payments --stop-after-init
 ```
 
 ---

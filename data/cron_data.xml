@@ -26,5 +26,29 @@
             <field name="user_id" ref="base.user_root"/>
         </record>
 
+        <!-- ✅ Hourly cron (shipped inactive): monitor non-subscription webshop Mollie payments for 60 days -->
+        <record id="cron_mollie_check_webshop_payments" model="ir.cron">
+            <field name="name">Mollie: Check Webshop Payments (60d Window)</field>
+            <field name="model_id" ref="payment.model_payment_transaction"/>
+            <field name="state">code</field>
+            <field name="code">model.cron_check_mollie_webshop_payments(batch_limit=100)</field>
+            <field name="interval_number">1</field>
+            <field name="interval_type">hours</field>
+            <field name="active">False</field>
+            <field name="user_id" ref="base.user_root"/>
+        </record>
+
+        <!-- ✅ Resume cron (shipped inactive): advances explicitly started ('in_progress') Backlog Dry-Run Reports -->
+        <record id="cron_mollie_resume_backlog_reports" model="ir.cron">
+            <field name="name">Mollie: Resume Backlog Dry-Run Report</field>
+            <field name="model_id" ref="model_mollie_backlog_report"/>
+            <field name="state">code</field>
+            <field name="code">model.cron_resume_mollie_backlog_reports()</field>
+            <field name="interval_number">10</field>
+            <field name="interval_type">minutes</field>
+            <field name="active">False</field>
+            <field name="user_id" ref="base.user_root"/>
+        </record>
+
     </data>
 </odoo>

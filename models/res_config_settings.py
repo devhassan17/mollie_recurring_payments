@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-from odoo import fields, models
+import logging
+from odoo import _, api, fields, models
+
+_logger = logging.getLogger(__name__)
 
 
 class ResConfigSettings(models.TransientModel):
@@ -57,3 +60,34 @@ class ResConfigSettings(models.TransientModel):
             "Finance Activity Assignee is configured. Defaults to Accounting Manager if unset."
         ),
     )
+
+    mollie_journal_setup_warning = fields.Text(
+        string="Mollie Journal Setup Warning",
+        compute="_compute_mollie_journal_setup_warning",
+        help=(
+            "Read-only check verifying that the Mollie payment journal's Default Account matches "
+            "the Outstanding Receipts Account of the Mollie inbound payment method line."
+        ),
+    )
+
+    @api.depends('mollie_recurring_company_id', 'company_id')
+    def _compute_mollie_journal_setup_warning(self):
+        Provider = self.env['payment.provider'].sudo()
+        for rec in self:
+            company = rec.mollie_recurring_company_id or rec.company_id or self.env.company
+            providers = Provider.search([
+                ('code', '=', 'mollie'),
+                ('company_id', '=', company.id),
+            ])
+            provider = providers.filtered(lambda p: p.state != 'disabled')[:1] or providers[:1]
+            if not provider:
+                warning = _(
+                    "No Mollie payment provider is configured for company '%(company)s'.",
+                    company=company.display_name,
+                )
+                _logger.warning("⚠️ [Mollie Setup Check] %s", warning)
+                rec.mollie_journal_setup_warning = warning
+                continue
+
+            check = provider._mollie_check_journal_account_setup(log_warning=True)
+            rec.mollie_journal_setup_warning = check.get('warning') or False

@@ -1,9 +1,17 @@
-import requests
+import datetime
 import logging
-from odoo import _, fields, models
+import requests
+from dateutil import parser as date_parser
+
+from odoo import _, api, fields, models
 from odoo.exceptions import UserError
+from odoo.tools.float_utils import float_compare
 
 _logger = logging.getLogger(__name__)
+
+MOLLIE_WEBSHOP_WINDOW_DAYS = 60
+MOLLIE_WEBSHOP_RECHECK_HOURS = 24
+MOLLIE_WEBSHOP_DEFAULT_BATCH_LIMIT = 100
 
 
 class PaymentTransaction(models.Model):
@@ -46,6 +54,22 @@ class PaymentTransaction(models.Model):
         readonly=True,
         copy=False,
         index=True,
+    )
+    mollie_last_check_attempt_at = fields.Datetime(
+        string="Mollie Last Check Attempt At",
+        readonly=True,
+        copy=False,
+        index=True,
+        help="Timestamp of the last Mollie status check attempt (including failed API calls) used to rotate the retry queue.",
+    )
+    mollie_webshop_alert_signature = fields.Char(
+        string="Mollie Webshop Alert Signature",
+        readonly=True,
+        copy=False,
+        help=(
+            "Stored signature of (status, refunded amount, charged-back amount) from the last "
+            "Finance alert created for this non-subscription webshop payment."
+        ),
     )
 
     def _mollie_build_payment_memo(self):
@@ -234,3 +258,281 @@ class PaymentTransaction(models.Model):
                 payload['lines'] = lines
               
         return payload
+
+    # -------------------------------------------------------------------------
+    # Task 3: Hourly Monitoring for Non-Subscription (Webshop) Mollie Payments
+    # -------------------------------------------------------------------------
+    @api.model
+    def _mollie_webshop_check_domain(self, now=None):
+        """
+        Domain for non-subscription Mollie transactions in state 'done' within 60 days
+        of payment that have not been successfully checked in the last 24 hours.
+        """
+        now = now or fields.Datetime.now()
+        window_start = now - datetime.timedelta(days=MOLLIE_WEBSHOP_WINDOW_DAYS)
+        recheck_cutoff = now - datetime.timedelta(hours=MOLLIE_WEBSHOP_RECHECK_HOURS)
+
+        date_field = 'last_state_change' if 'last_state_change' in self._fields else 'create_date'
+        domain = [
+            ('provider_id.code', '=', 'mollie'),
+            ('mollie_subscription_order_id', '=', False),
+            ('state', '=', 'done'),
+            ('provider_reference', '!=', False),
+            '|',
+                ('mollie_paid_at', '>=', window_start),
+                '&', ('mollie_paid_at', '=', False), (date_field, '>=', window_start),
+            '|',
+                ('mollie_last_checked_at', '=', False),
+                ('mollie_last_checked_at', '<=', recheck_cutoff),
+        ]
+
+        company_id = self.env['sale.order'].sudo()._get_mollie_recurring_company_id()
+        if company_id:
+            domain = [('company_id', '=', company_id)] + domain
+        return domain
+
+    @api.model
+    def _mollie_webshop_select_batch(self, batch_limit=MOLLIE_WEBSHOP_DEFAULT_BATCH_LIMIT, now=None):
+        """
+        Select up to `batch_limit` eligible webshop transactions, prioritizing never-attempted
+        transactions first and then oldest-attempted transactions so failed API calls rotate
+        to the back of the queue instead of blocking other transactions.
+        """
+        base_domain = self._mollie_webshop_check_domain(now=now)
+        Tx = self.sudo()
+
+        never_attempted = Tx.search(
+            base_domain + [('mollie_last_check_attempt_at', '=', False)],
+            order='id asc',
+            limit=batch_limit,
+        )
+        remaining = batch_limit - len(never_attempted)
+        if remaining <= 0:
+            return never_attempted
+
+        previously_attempted = Tx.search(
+            base_domain + [('mollie_last_check_attempt_at', '!=', False)],
+            order='mollie_last_check_attempt_at asc, id asc',
+            limit=remaining,
+        )
+        return never_attempted | previously_attempted
+
+    def _mollie_extract_webshop_amounts(self, data, headers=None):
+        """
+        Extract (status, refunded_amount, charged_back_amount) from a Mollie v2 payment payload.
+        Falls back to _links.chargebacks / _links.refunds when summary fields are absent.
+        """
+        self.ensure_one()
+        status = (data.get('status') or '').strip()
+        sale_helper = self.env['sale.order'].sudo()
+
+        def _parse_val(obj):
+            try:
+                return float((obj or {}).get('value') or 0.0)
+            except (ValueError, TypeError):
+                return 0.0
+
+        refunded_amount = _parse_val(data.get('amountRefunded'))
+        charged_back_amount = _parse_val(data.get('amountChargedBack'))
+
+        links = data.get('_links') or {}
+        cb_href = (links.get('chargebacks') or {}).get('href')
+        if charged_back_amount <= 0.0 and cb_href and headers:
+            try:
+                cb_resp = sale_helper._mollie_api_request(
+                    method='GET', url=cb_href, headers=headers, timeout=15, max_retries=2,
+                )
+                if cb_resp is not None and cb_resp.status_code == 200 and cb_resp.content:
+                    for cb in (cb_resp.json().get('_embedded') or {}).get('chargebacks') or []:
+                        if cb.get('reversedAt'):
+                            continue
+                        charged_back_amount += _parse_val(cb.get('amount'))
+            except Exception as err:
+                _logger.warning("⚠️ Failed to fetch webshop chargebacks link %s: %s", cb_href, err)
+
+        ref_href = (links.get('refunds') or {}).get('href')
+        if refunded_amount <= 0.0 and ref_href and headers:
+            try:
+                ref_resp = sale_helper._mollie_api_request(
+                    method='GET', url=ref_href, headers=headers, timeout=15, max_retries=2,
+                )
+                if ref_resp is not None and ref_resp.status_code == 200 and ref_resp.content:
+                    for ref in (ref_resp.json().get('_embedded') or {}).get('refunds') or []:
+                        if (ref.get('status') or '').lower() == 'failed':
+                            continue
+                        refunded_amount += _parse_val(ref.get('amount'))
+            except Exception as err:
+                _logger.warning("⚠️ Failed to fetch webshop refunds link %s: %s", ref_href, err)
+
+        return status, round(refunded_amount, 2), round(charged_back_amount, 2)
+
+    def _mollie_build_webshop_signature(self, status, refunded_amount, charged_back_amount):
+        return f"{status}|ref:{refunded_amount:.2f}|cb:{charged_back_amount:.2f}"
+
+    def _mollie_process_webshop_payment_payload(self, data, headers=None, now=None):
+        """
+        Inspect a verified Mollie v2 payload for a non-subscription webshop payment.
+        - Updates mollie_last_checked_at (and mollie_paid_at if missing).
+        - NEVER reverses or modifies any payment, invoice, or transaction state.
+        - If status != 'paid', refunded > 0, or charged_back > 0, and the signature differs
+          from mollie_webshop_alert_signature, creates ONE Finance mail.activity and stores
+          the new signature.
+        """
+        self.ensure_one()
+        now = now or fields.Datetime.now()
+        payment_id = self.provider_reference
+        precision = (self.currency_id.rounding if self.currency_id else 0.01) or 0.01
+
+        status, refunded_amount, charged_back_amount = self._mollie_extract_webshop_amounts(
+            data, headers=headers
+        )
+
+        write_vals = {
+            'mollie_last_checked_at': now,
+            'mollie_last_check_attempt_at': now,
+        }
+        if not self.mollie_paid_at and data.get('paidAt'):
+            try:
+                write_vals['mollie_paid_at'] = date_parser.isoparse(data['paidAt']).replace(tzinfo=None)
+            except Exception:
+                pass
+
+        has_refund = float_compare(refunded_amount, 0.0, precision_rounding=precision) > 0
+        has_chargeback = float_compare(charged_back_amount, 0.0, precision_rounding=precision) > 0
+        non_paid_status = (status != 'paid')
+        has_problem = bool(non_paid_status or has_refund or has_chargeback)
+
+        if has_problem:
+            signature = self._mollie_build_webshop_signature(status, refunded_amount, charged_back_amount)
+            if signature != (self.mollie_webshop_alert_signature or ''):
+                currency_name = (self.currency_id.name if self.currency_id else '') or (
+                    (data.get('amount') or {}).get('currency') or 'EUR'
+                )
+                problems = []
+                if non_paid_status:
+                    problems.append(f"status={status or 'unknown'}")
+                if has_refund:
+                    problems.append(f"refund {refunded_amount:.2f} {currency_name}")
+                if has_chargeback:
+                    problems.append(f"chargeback {charged_back_amount:.2f} {currency_name}")
+                problem_label = ", ".join(problems)
+
+                # Pick a mail.activity.mixin target (invoice -> sale order -> partner)
+                target = (
+                    self.invoice_ids.sorted('id', reverse=True)[:1]
+                    or self.sale_order_ids.sorted('id', reverse=True)[:1]
+                    or self.partner_id
+                )
+                inv_names = ", ".join(self.invoice_ids.mapped('name')) or "N/A"
+                so_names = ", ".join(self.sale_order_ids.mapped('name')) or "N/A"
+                summary = f"Mollie Webshop Payment Alert ({problem_label}): {payment_id}"
+                note = (
+                    f"<p>Mollie reported an issue on webshop payment <b>{payment_id}</b> "
+                    f"(Transaction: <b>{self.reference}</b>):</p>"
+                    f"<ul>"
+                    f"<li><b>Mollie Status:</b> {status or 'N/A'}</li>"
+                    f"<li><b>Refunded Amount:</b> {refunded_amount:.2f} {currency_name}</li>"
+                    f"<li><b>Charged-Back Amount:</b> {charged_back_amount:.2f} {currency_name}</li>"
+                    f"<li><b>Invoice(s):</b> {inv_names}</li>"
+                    f"<li><b>Sale Order(s):</b> {so_names}</li>"
+                    f"</ul>"
+                    f"<p>No automatic reversal was performed. Please review in Accounting.</p>"
+                )
+                sale_helper = self.env['sale.order'].sudo().with_company(self.company_id)
+                sale_helper._mollie_schedule_finance_activity(target, summary, note)
+                write_vals['mollie_webshop_alert_signature'] = signature
+                _logger.warning(
+                    "⚠️ Webshop Mollie payment %s (tx %s) flagged for Finance: %s",
+                    payment_id, self.reference, problem_label,
+                )
+
+        self.sudo().write(write_vals)
+        return True
+
+    @api.model
+    def cron_check_mollie_webshop_payments(self, batch_limit=MOLLIE_WEBSHOP_DEFAULT_BATCH_LIMIT):
+        """
+        Hourly cron (shipped inactive by default) that checks non-subscription Mollie
+        transactions in state 'done' within 60 days after payment, at most once per 24h,
+        in bounded batches.
+        - Isolates each transaction in a savepoint.
+        - Updates mollie_last_checked_at ONLY after a successful HTTP 200 Mollie response.
+        - Rotates failed API calls to the back of the queue via mollie_last_check_attempt_at
+          so they never block other transactions.
+        - Never reverses payments automatically; schedules one Finance activity per distinct
+          problem signature (status + refunded amount + charged-back amount).
+        """
+        now = fields.Datetime.now()
+        batch = self._mollie_webshop_select_batch(batch_limit=batch_limit, now=now)
+        if not batch:
+            _logger.info("✅ Mollie webshop payment check: 0 transactions due.")
+            return True
+
+        sale_helper = self.env['sale.order'].sudo()
+        checked_ok = 0
+        failed_calls = 0
+
+        for tx in batch:
+            payment_id = tx.provider_reference
+            provider = tx.provider_id
+            api_key, block_reason = sale_helper._mollie_get_safe_api_key(provider, for_charge=False)
+            if not api_key:
+                _logger.warning(
+                    "🛑 Skipping webshop Mollie check for tx %s (%s): %s",
+                    tx.reference, payment_id, block_reason,
+                )
+                tx.sudo().write({'mollie_last_check_attempt_at': now})
+                failed_calls += 1
+                continue
+
+            headers = {
+                'Authorization': f'Bearer {api_key}',
+                'Content-Type': 'application/json',
+            }
+
+            try:
+                resp = sale_helper._mollie_api_request(
+                    method='GET',
+                    url=f'https://api.mollie.com/v2/payments/{payment_id}',
+                    headers=headers,
+                    timeout=15,
+                    max_retries=3,
+                )
+            except Exception as req_err:
+                _logger.warning(
+                    "⚠️ Webshop Mollie GET exception for tx %s (%s): %s — will retry later.",
+                    tx.reference, payment_id, req_err,
+                )
+                tx.sudo().write({'mollie_last_check_attempt_at': now})
+                failed_calls += 1
+                continue
+
+            if resp is None or resp.status_code != 200:
+                status_code = resp.status_code if resp is not None else 'N/A'
+                text = resp.text if resp is not None else 'No response'
+                _logger.warning(
+                    "⚠️ Webshop Mollie GET failed for tx %s (%s) [HTTP %s]: %s — will retry later.",
+                    tx.reference, payment_id, status_code, text,
+                )
+                tx.sudo().write({'mollie_last_check_attempt_at': now})
+                failed_calls += 1
+                continue
+
+            data = resp.json() if resp.content else {}
+            try:
+                with self.env.cr.savepoint():
+                    tx._mollie_process_webshop_payment_payload(data, headers=headers, now=now)
+                checked_ok += 1
+            except Exception as proc_err:
+                _logger.exception(
+                    "❌ Failed processing webshop Mollie payload for tx %s (%s): %s",
+                    tx.reference, payment_id, proc_err,
+                )
+                tx.sudo().write({'mollie_last_check_attempt_at': now})
+                failed_calls += 1
+
+        _logger.info(
+            "✅ Mollie webshop payment check finished: %d/%d checked OK, %d failed/deferred.",
+            checked_ok, len(batch), failed_calls,
+        )
+        return True

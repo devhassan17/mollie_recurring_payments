@@ -1,2 +1,4 @@
 id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
 access_mollie_voucher_config,mollie.voucher.config,model_mollie_voucher_config,base.group_system,1,1,1,1
+access_mollie_backlog_report_account_manager,mollie.backlog.report account manager,model_mollie_backlog_report,account.group_account_manager,1,1,1,1
+access_mollie_backlog_report_line_account_manager,mollie.backlog.report.line account manager,model_mollie_backlog_report_line,account.group_account_manager,1,1,1,1

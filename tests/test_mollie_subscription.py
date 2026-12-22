@@ -84,6 +84,22 @@ class TestMollieSubscription(TransactionCase):
                 **acc_company_vals,
             })
 
+        # Ensure self.bank_account is distinct from self.mollie_outstanding_account for mismatch tests
+        if bank_account == self.mollie_outstanding_account:
+            other_bank = Account.search(
+                [('account_type', 'in', ('asset_cash', 'asset_current')), ('id', '!=', self.mollie_outstanding_account.id)] + acc_company_domain,
+                limit=1,
+            )
+            if not other_bank:
+                other_bank = Account.create({
+                    'name': 'Test Bank Account Separate',
+                    'code': 'BNKTST98',
+                    'account_type': 'asset_cash',
+                    **acc_company_vals,
+                })
+            bank_account = other_bank
+        self.bank_account = bank_account
+
         # 4. First bank journal (simulates Rabobank id 13 — MUST NOT be used for Mollie)
         self.rabo_journal = self.env['account.journal'].search([
             ('type', '=', 'bank'),
@@ -96,12 +112,14 @@ class TestMollieSubscription(TransactionCase):
                 'code': 'TRABO',
                 'sequence': 1,
                 'company_id': self.company.id,
-                'default_account_id': bank_account.id,
+                'default_account_id': self.bank_account.id,
             })
         elif not self.rabo_journal.default_account_id:
-            self.rabo_journal.default_account_id = bank_account.id
+            self.rabo_journal.default_account_id = self.bank_account.id
 
         # 5. Dedicated Mollie Payments journal with a unique code (never collides with existing MOLLI journal)
+        # Default account is set to the same account as the Mollie payment method line's payment_account_id
+        # so Odoo 18 marks Mollie payments as is_matched=True / state='paid' and invoices as payment_state='paid'.
         journal_code = 'TMOL'
         idx = 1
         while self.env['account.journal'].search_count([
@@ -115,7 +133,7 @@ class TestMollieSubscription(TransactionCase):
             'code': journal_code,
             'sequence': 50,
             'company_id': self.company.id,
-            'default_account_id': bank_account.id,
+            'default_account_id': self.mollie_outstanding_account.id,
         })
 
         # 6. Mollie Payment Provider linked to Mollie Payments journal
@@ -300,9 +318,9 @@ class TestMollieSubscription(TransactionCase):
         res = self.sale_order._mollie_sync_payment_data(payment_id, payload)
         self.assertTrue(res)
 
-        # Invoice must be paid / in_payment
+        # Invoice must reach exactly 'paid' (not stop at 'in_payment')
         self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
-        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertEqual(self.invoice.payment_state, 'paid')
         self.assertEqual(self.invoice.mollie_payment_id, payment_id)
 
         # payment.transaction must exist with provider=Mollie, provider_reference=tr_..., operation=offline, no sale_order_ids
@@ -324,6 +342,15 @@ class TestMollieSubscription(TransactionCase):
         self.assertEqual(payment.payment_method_line_id, self.mollie_method_line)
         self.assertEqual(payment.payment_method_line_id.payment_provider_id, self.mollie_provider)
         self.assertEqual(payment.mollie_payment_id, payment_id)
+        self.assertTrue(payment.is_matched, "Payment must have is_matched=True when journal default account matches outstanding account")
+        self.assertEqual(payment.state, 'paid', "Payment state must reach 'paid'")
+        self.assertTrue(payment.move_id, "Payment must have a journal entry")
+        self.assertEqual(payment.move_id.state, 'posted', "Payment journal entry must be posted")
+        outstanding_lines = payment.move_id.line_ids.filtered(
+            lambda l: l.account_id == self.mollie_outstanding_account
+        )
+        self.assertTrue(outstanding_lines, "Posted journal entry must have a line on the Mollie outstanding account")
+        self.assertAlmostEqual(sum(outstanding_lines.mapped('debit')), 100.0, places=2)
 
         # Memo / payment_reference must contain both tr_ id and invoice number
         memo_val = payment.memo if 'memo' in payment._fields else payment.payment_reference
@@ -386,7 +413,14 @@ class TestMollieSubscription(TransactionCase):
         self.assertTrue(tx.payment_id)
         self.assertEqual(tx.payment_id.journal_id, self.mollie_journal)
         self.assertEqual(tx.payment_id.payment_method_line_id, self.mollie_method_line)
-        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertTrue(tx.payment_id.is_matched)
+        self.assertEqual(tx.payment_id.state, 'paid')
+        self.assertTrue(tx.payment_id.move_id and tx.payment_id.move_id.state == 'posted')
+        outstanding_lines = tx.payment_id.move_id.line_ids.filtered(
+            lambda l: l.account_id == self.mollie_outstanding_account
+        )
+        self.assertAlmostEqual(sum(outstanding_lines.mapped('debit')), 100.0, places=2)
+        self.assertEqual(self.invoice.payment_state, 'paid')
         self.assertEqual(self.sale_order.mollie_last_payment_status, 'paid')
         self.assertTrue(self.sale_order.mollie_last_payment_paid)
 
@@ -464,11 +498,14 @@ class TestMollieSubscription(TransactionCase):
             'paidAt': '2026-11-20T09:00:00+00:00',
         })
         self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
-        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertEqual(self.invoice.payment_state, 'paid')
 
         tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
         payment = tx.payment_id
         self.assertTrue(payment)
+        self.assertTrue(payment.is_matched)
+        self.assertEqual(payment.state, 'paid')
+        self.assertTrue(payment.move_id and payment.move_id.state == 'posted')
 
         # Step 2: Mollie v2 reports full chargeback (status stays 'paid', amountChargedBack == '100.00')
         self.sale_order._mollie_sync_payment_data(payment_id, {
@@ -522,7 +559,7 @@ class TestMollieSubscription(TransactionCase):
             'paidAt': '2026-11-20T09:00:00+00:00',
         })
         self.invoice.invalidate_recordset(['payment_state'])
-        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertEqual(self.invoice.payment_state, 'paid')
 
         partial_payload = {
             'id': payment_id,
@@ -543,7 +580,7 @@ class TestMollieSubscription(TransactionCase):
 
         tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
         self.invoice.invalidate_recordset(['payment_state'])
-        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.assertEqual(self.invoice.payment_state, 'paid')
         self.assertTrue(self.sale_order.mollie_partial_chargeback)
         self.assertAlmostEqual(self.sale_order.mollie_charged_back_amount, 25.0, places=2)
         self.assertEqual(tx.mollie_chargeback_status, 'partial')
@@ -592,8 +629,9 @@ class TestMollieSubscription(TransactionCase):
         })
         legacy_payment = reg._create_payments()
         legacy_payment.sudo().write({'mollie_payment_id': payment_id})
-        self.invoice.invalidate_recordset(['payment_state'])
-        self.assertIn(self.invoice.payment_state, ('paid', 'in_payment'))
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertIn(legacy_payment.state, ('in_process', 'paid'))
+        self.assertAlmostEqual(self.invoice.amount_residual, 0.0, places=2)
 
         # Trigger full chargeback
         cb_payload = {
@@ -710,6 +748,11 @@ class TestMollieSubscription(TransactionCase):
         payments = self.env['account.payment'].search([('mollie_payment_id', '=', payment_id)])
         self.assertEqual(len(txs), 1, "Duplicate webhooks must not create duplicate payment.transaction records")
         self.assertEqual(len(payments), 1, "Duplicate webhooks must not create duplicate account.payment records")
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(self.invoice.payment_state, 'paid')
+        self.assertTrue(payments.is_matched)
+        self.assertEqual(payments.state, 'paid')
+        self.assertTrue(payments.move_id and payments.move_id.state == 'posted')
 
     # -------------------------------------------------------------------------
     # Test 7: Reversal failure does NOT advance status (allows retry)
@@ -1107,3 +1150,468 @@ class TestMollieSubscription(TransactionCase):
             any('same-day duplicate guard' in str(m.body or '').lower() for m in inv2.message_ids),
             "Chatter warning must be posted on the second renewal invoice",
         )
+
+    # -------------------------------------------------------------------------
+    # Test 13 (Task 1 & Task 2): Mismatched accounts -> in_payment + warning
+    # -------------------------------------------------------------------------
+    def test_mismatched_journal_accounts_leave_in_payment_and_warn(self):
+        """When Mollie journal default_account_id differs from the Mollie method line's
+        payment_account_id:
+        - Task 1 setup check returns ok=False and surfaces a warning on res.config.settings,
+        - Payment processing is NOT blocked (even if the setup check itself raises),
+        - When the Accounting app (account_accountant) is installed, the invoice stays 'in_payment'
+          and payment.is_matched is False."""
+        # Clean setup first -> no warning
+        ok_check = self.mollie_provider._mollie_check_journal_account_setup(log_warning=False)
+        self.assertTrue(ok_check['ok'])
+        self.assertFalse(ok_check['warning'])
+        settings_ok = self.env['res.config.settings'].with_company(self.company).create({
+            'mollie_recurring_company_id': self.company.id,
+        })
+        self.assertFalse(settings_ok.mollie_journal_setup_warning)
+
+        # Introduce mismatch: journal default account != method line payment_account_id
+        self.mollie_journal.default_account_id = self.bank_account.id
+        mismatch_check = self.mollie_provider._mollie_check_journal_account_setup(log_warning=True)
+        self.assertFalse(mismatch_check['ok'])
+        self.assertTrue(mismatch_check['warning'])
+        self.assertIn('in_payment', mismatch_check['warning'])
+
+        settings_warn = self.env['res.config.settings'].with_company(self.company).create({
+            'mollie_recurring_company_id': self.company.id,
+        })
+        self.assertTrue(
+            settings_warn.mollie_journal_setup_warning,
+            "Settings page must display a warning when journal default account differs from method line account",
+        )
+
+        # Empty payment_account_id must also trigger warning
+        self.mollie_method_line.payment_account_id = False
+        empty_check = self.mollie_provider._mollie_check_journal_account_setup(log_warning=False)
+        self.assertFalse(empty_check['ok'])
+        self.assertTrue(empty_check['warning'])
+        # Restore outstanding account on method line (keeping mismatch against journal default_account_id)
+        self.mollie_method_line.payment_account_id = self.mollie_outstanding_account.id
+
+        # Payment must STILL succeed (never blocked by warning)
+        payment_id = 'tr_mismatch_001'
+        self.sale_order.last_payment_id = payment_id
+        self.sale_order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'ideal',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'paidAt': '2026-12-05T10:00:00+00:00',
+        })
+
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        payment = tx.payment_id
+        self.assertTrue(payment)
+        self.assertEqual(payment.move_id.state, 'posted')
+        self.invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertAlmostEqual(self.invoice.amount_residual, 0.0, places=2)
+
+        accounting_installed = bool(self.env['ir.module.module'].sudo().search_count([
+            ('name', '=', 'account_accountant'),
+            ('state', '=', 'installed'),
+        ]))
+        if accounting_installed:
+            self.assertFalse(payment.is_matched)
+            self.assertEqual(self.invoice.payment_state, 'in_payment')
+
+        # Even if _mollie_check_journal_account_setup raises unexpectedly, payment must NOT roll back
+        self.mollie_journal.default_account_id = self.mollie_outstanding_account.id
+        order2, inv2 = self._create_order_and_invoice()
+        pid2 = 'tr_check_boom_001'
+        order2.last_payment_id = pid2
+        with patch.object(type(self.mollie_provider), '_mollie_check_journal_account_setup', side_effect=RuntimeError("Boom")):
+            order2._mollie_sync_payment_data(pid2, {
+                'id': pid2,
+                'status': 'paid',
+                'method': 'ideal',
+                'amount': {'currency': self.currency.name, 'value': '100.00'},
+            })
+        inv2.invalidate_recordset(['payment_state'])
+        self.assertEqual(inv2.payment_state, 'paid')
+
+    # -------------------------------------------------------------------------
+    # Test 14 (Task 3): Hourly webshop check, signature dedup & non-blocking queue
+    # -------------------------------------------------------------------------
+    def test_webshop_hourly_check_signature_dedup_and_queue_rotation(self):
+        """Verify Task 3 webshop monitoring cron:
+        - Shipped hourly with active=False,
+        - Checks non-subscription Mollie 'done' transactions within 60 days (<=1/24h),
+        - Creates 1 Finance activity per distinct (status, refunded, charged_back) signature,
+          so a chargeback after a refund creates a new alert while repeats do not duplicate,
+        - Never reverses payments automatically,
+        - Failed API calls do NOT update mollie_last_checked_at and do NOT block the queue."""
+        cron = self.env.ref('mollie_recurring_payments.cron_mollie_check_webshop_payments', raise_if_not_found=False)
+        self.assertTrue(cron)
+        self.assertFalse(cron.active, "Webshop monitoring cron must ship with active=False")
+        self.assertEqual(cron.interval_number, 1)
+        self.assertEqual(cron.interval_type, 'hours')
+
+        Tx = self.env['payment.transaction'].sudo()
+        pm = self.mollie_provider.payment_method_ids[:1] or self.env['payment.method'].sudo().search([], limit=1)
+        now = fields.Datetime.now()
+
+        # Create 3 non-subscription webshop transactions (mollie_subscription_order_id = False)
+        def _make_webshop_tx(ref, pid, inv, paid_days_ago=5):
+            tx = Tx.with_company(self.company).create({
+                'provider_id': self.mollie_provider.id,
+                'payment_method_id': pm.id,
+                'reference': ref,
+                'provider_reference': pid,
+                'amount': 100.0,
+                'currency_id': self.currency.id,
+                'partner_id': self.partner.id,
+                'operation': 'online_redirect',
+                'invoice_ids': [(6, 0, inv.ids)],
+                'mollie_paid_at': now - datetime.timedelta(days=paid_days_ago),
+            })
+            tx._set_done()
+            return tx
+
+        _o1, inv_fail = self._create_order_and_invoice()
+        _o2, inv_ok = self._create_order_and_invoice()
+        _o3, inv_old = self._create_order_and_invoice()
+
+        tx_fail = _make_webshop_tx('WEB-FAIL-01', 'tr_web_fail_01', inv_fail, paid_days_ago=5)
+        tx_ok = _make_webshop_tx('WEB-OK-01', 'tr_web_ok_01', inv_ok, paid_days_ago=3)
+        tx_old = _make_webshop_tx('WEB-OLD-01', 'tr_web_old_01', inv_old, paid_days_ago=65)
+        test_tx_ids = [tx_fail.id, tx_ok.id, tx_old.id]
+
+        orig_domain_fn = type(Tx)._mollie_webshop_check_domain
+
+        def _scoped_webshop_domain(model_self, now=None):
+            return orig_domain_fn(model_self, now=now) + [('id', 'in', test_tx_ids)]
+
+        # >60 days old must be excluded by the real domain
+        domain = Tx._mollie_webshop_check_domain(now=now)
+        eligible = Tx.search(domain + [('id', 'in', test_tx_ids)])
+        self.assertIn(tx_fail, eligible)
+        self.assertIn(tx_ok, eligible)
+        self.assertNotIn(tx_old, eligible)
+
+        # Run 1: tx_fail hits HTTP 500, tx_ok returns paid with refund 20.00
+        def _fake_api_run1(model_self, method, url, **kwargs):
+            resp = MagicMock()
+            if 'tr_web_fail_01' in url:
+                resp.status_code = 500
+                resp.content = b'Server error'
+                resp.text = 'Server error'
+                return resp
+            resp.status_code = 200
+            resp.content = b'{}'
+            resp.json.return_value = {
+                'id': 'tr_web_ok_01',
+                'status': 'paid',
+                'amount': {'currency': self.currency.name, 'value': '100.00'},
+                'amountRefunded': {'currency': self.currency.name, 'value': '20.00'},
+            }
+            return resp
+
+        with patch.object(type(Tx), '_mollie_webshop_check_domain', _scoped_webshop_domain), \
+             patch.object(type(self.sale_order), '_mollie_api_request', _fake_api_run1):
+            Tx.cron_check_mollie_webshop_payments(batch_limit=100)
+
+        tx_fail.invalidate_recordset()
+        tx_ok.invalidate_recordset()
+        # Failed API call: mollie_last_checked_at stays False, attempt timestamp recorded
+        self.assertFalse(tx_fail.mollie_last_checked_at)
+        self.assertTrue(tx_fail.mollie_last_check_attempt_at)
+        # Refunded webshop tx: checked_at set, signature saved, 1 Finance activity created, tx still 'done'
+        self.assertTrue(tx_ok.mollie_last_checked_at)
+        self.assertEqual(tx_ok.state, 'done')
+        self.assertEqual(tx_ok.mollie_webshop_alert_signature, 'paid|ref:20.00|cb:0.00')
+        acts_ok = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', inv_ok.id),
+        ])
+        self.assertEqual(len(acts_ok), 1)
+        self.assertEqual(acts_ok.user_id, self.finance_user)
+
+        # Queue rotation test: add a brand-new never-attempted tx; batch_limit=1 must pick the
+        # never-attempted tx BEFORE the previously-failed tx_fail!
+        _o4, inv_new = self._create_order_and_invoice()
+        tx_new = _make_webshop_tx('WEB-NEW-01', 'tr_web_new_01', inv_new, paid_days_ago=1)
+        test_tx_ids.append(tx_new.id)
+        with patch.object(type(Tx), '_mollie_webshop_check_domain', _scoped_webshop_domain):
+            next_batch = Tx._mollie_webshop_select_batch(batch_limit=1, now=now)
+        self.assertEqual(next_batch, tx_new, "Failed API call must not block never-attempted transactions in queue")
+
+        # Run 2 (25 hours later): tx_ok still has same refund 20.00 -> NO duplicate activity!
+        tx_ok.sudo().write({'mollie_last_checked_at': now - datetime.timedelta(hours=25)})
+        tx_ok._mollie_process_webshop_payment_payload({
+            'id': 'tr_web_ok_01',
+            'status': 'paid',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'amountRefunded': {'currency': self.currency.name, 'value': '20.00'},
+        })
+        acts_ok_after_repeat = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', inv_ok.id),
+        ])
+        self.assertEqual(len(acts_ok_after_repeat), 1, "Unchanged problem signature must not duplicate Finance activity")
+
+        # Run 3: chargeback 80.00 occurs AFTER refund 20.00 -> signature changes -> NEW Finance activity created!
+        tx_ok._mollie_process_webshop_payment_payload({
+            'id': 'tr_web_ok_01',
+            'status': 'paid',
+            'amount': {'currency': self.currency.name, 'value': '100.00'},
+            'amountRefunded': {'currency': self.currency.name, 'value': '20.00'},
+            'amountChargedBack': {'currency': self.currency.name, 'value': '80.00'},
+        })
+        tx_ok.invalidate_recordset()
+        self.assertEqual(tx_ok.mollie_webshop_alert_signature, 'paid|ref:20.00|cb:80.00')
+        acts_ok_after_cb = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', inv_ok.id),
+        ])
+        self.assertEqual(len(acts_ok_after_cb), 2, "Chargeback after refund must create a new Finance activity")
+
+    # -------------------------------------------------------------------------
+    # Test 15 (Task 4): Backlog dry-run report, ID coverage, duplicates, retry, CSV
+    # -------------------------------------------------------------------------
+    def test_backlog_report_id_coverage_classification_duplicates_retry_and_csv(self):
+        """Verify Task 4 dry-run backlog report:
+        - Resume cron ships with active=False and only processes explicitly started reports,
+        - Zero-API ID coverage check reports per-journal source counts,
+        - Resolves ID from payment.mollie_payment_id -> tx -> memo -> single reconciled invoice (never >1),
+        - DB-wide duplicate Mollie ID across any journal classifies all as MANUAL_REVIEW ('duplicate Mollie ID'),
+        - Blocked API key stops run cleanly without marking payments MANUAL_REVIEW,
+        - API errors can be retried in-place without rerunning the full report,
+        - Detail CSV has strictly 12 columns; summary CSV splits totals by currency,
+        - Zero mutations to payments, invoices, or moves."""
+        import csv
+        import io
+
+        resume_cron = self.env.ref('mollie_recurring_payments.cron_mollie_resume_backlog_reports', raise_if_not_found=False)
+        self.assertTrue(resume_cron)
+        self.assertFalse(resume_cron.active, "Backlog resume cron must ship with active=False")
+
+        # Put Mollie test journal into mismatched-account mode and create an isolated Rabobank-style
+        # test journal (avoids scanning thousands of pre-existing staging Rabobank payments).
+        self.mollie_journal.default_account_id = self.bank_account.id
+        rabo_code = 'TRBK'
+        ridx = 1
+        while self.env['account.journal'].search_count([
+            ('code', '=', rabo_code), ('company_id', '=', self.company.id)
+        ]):
+            ridx += 1
+            rabo_code = f'TR{ridx}'
+        rabo_test_journal = self.env['account.journal'].create({
+            'name': 'Rabobank Backlog Test',
+            'type': 'bank',
+            'code': rabo_code,
+            'sequence': 51,
+            'company_id': self.company.id,
+            'default_account_id': self.bank_account.id,
+        })
+        rabo_line = rabo_test_journal.inbound_payment_method_line_ids[:1]
+        if not rabo_line:
+            manual_method = self.env['account.payment.method'].search([
+                ('payment_type', '=', 'inbound'), ('code', '=', 'manual'),
+            ], limit=1)
+            rabo_line = self.env['account.payment.method.line'].create({
+                'name': 'Manual Payment',
+                'payment_method_id': manual_method.id,
+                'journal_id': rabo_test_journal.id,
+            })
+        rabo_line.payment_account_id = self.mollie_outstanding_account.id
+
+        def _create_open_payment(journal, method_line, amount=100.0, mollie_id=False, memo=False, invoices=None):
+            if invoices:
+                reg = self.env['account.payment.register'].with_company(self.company).with_context(
+                    active_model='account.move',
+                    active_ids=invoices.ids,
+                ).sudo().create({
+                    'payment_date': fields.Date.today(),
+                    'amount': amount,
+                    'journal_id': journal.id,
+                    'payment_method_line_id': method_line.id,
+                    'group_payment': True,
+                })
+                pay = reg._create_payments()
+            else:
+                pay_vals = {
+                    'payment_type': 'inbound',
+                    'partner_type': 'customer',
+                    'partner_id': self.partner.id,
+                    'company_id': self.company.id,
+                    'amount': amount,
+                    'currency_id': self.currency.id,
+                    'journal_id': journal.id,
+                    'payment_method_line_id': method_line.id,
+                }
+                pay = self.env['account.payment'].sudo().create(pay_vals)
+                pay.action_post()
+            extra = {}
+            if mollie_id is not False:
+                extra['mollie_payment_id'] = mollie_id
+            if memo is not False and 'memo' in pay._fields:
+                extra['memo'] = memo
+            if extra:
+                pay.sudo().write(extra)
+            pay.invalidate_recordset()
+            self.assertEqual(pay.state, 'in_process')
+            return pay
+
+        # 1) payment.mollie_payment_id -> paid (MARK_PAID)
+        _o1, inv_paid = self._create_order_and_invoice(price=100.0)
+        p_paid = _create_open_payment(self.mollie_journal, self.mollie_method_line, 100.0, mollie_id='tr_bk_paid_01', invoices=inv_paid)
+
+        # 2) memo -> failed (REVERSE)
+        _o2, inv_fail = self._create_order_and_invoice(price=50.0)
+        p_rev = _create_open_payment(rabo_test_journal, rabo_line, 50.0, memo='INV/2026 - tr_bk_fail_02', invoices=inv_fail)
+
+        # 3) single reconciled invoice -> chargeback (MANUAL_REVIEW)
+        _o3, inv_cb = self._create_order_and_invoice(price=75.0)
+        inv_cb.sudo().write({'mollie_payment_id': 'tr_bk_cb_03'})
+        p_cb = _create_open_payment(rabo_test_journal, rabo_line, 75.0, invoices=inv_cb)
+
+        # 4) TWO reconciled invoices -> must NOT use invoice mollie_payment_id (MANUAL_REVIEW missing ID)
+        _o4a, inv_m1 = self._create_order_and_invoice(price=30.0)
+        _o4b, inv_m2 = self._create_order_and_invoice(price=30.0)
+        inv_m1.sudo().write({'mollie_payment_id': 'tr_bk_multi_04'})
+        inv_m2.sudo().write({'mollie_payment_id': 'tr_bk_multi_04'})
+        p_multi = _create_open_payment(rabo_test_journal, rabo_line, 60.0, invoices=(inv_m1 | inv_m2))
+
+        # 5) Duplicate Mollie ID across TWO journals (one on Mollie, one on Rabobank) -> BOTH MANUAL_REVIEW 'duplicate Mollie ID'
+        p_dup1 = _create_open_payment(self.mollie_journal, self.mollie_method_line, 40.0, mollie_id='tr_bk_dup_05')
+        p_dup2 = _create_open_payment(rabo_test_journal, rabo_line, 40.0, memo='tr_bk_dup_05')
+
+        # 6) API error then retry succeeds -> updates in-place to MARK_PAID
+        p_err = _create_open_payment(self.mollie_journal, self.mollie_method_line, 25.0, mollie_id='tr_bk_err_06')
+
+        # 7) Amount mismatch -> MANUAL_REVIEW
+        p_amt = _create_open_payment(self.mollie_journal, self.mollie_method_line, 80.0, mollie_id='tr_bk_amt_07')
+
+        Report = self.env['mollie.backlog.report']
+        report = Report.create({
+            'name': 'Test Backlog Run',
+            'company_id': self.company.id,
+            'journal_ids': [(6, 0, [self.mollie_journal.id, rabo_test_journal.id])],
+            'batch_size': 3,
+        })
+
+        # Draft report must NOT be touched by resume cron
+        with patch.object(type(self.sale_order), '_mollie_api_request') as mock_api:
+            Report.cron_resume_mollie_backlog_reports()
+            mock_api.assert_not_called()
+            self.assertEqual(report.state, 'draft')
+
+            # Zero-API ID coverage check must NOT call Mollie API
+            report.action_check_id_coverage()
+            mock_api.assert_not_called()
+            self.assertTrue(report.id_coverage_checked_at)
+            self.assertTrue(report.id_coverage_summary_html)
+            self.assertGreaterEqual(report.total_matching_payments, 7)
+
+        # Blocked API key must stop run with UserError and create ZERO lines
+        if 'mollie_api_key' in self.mollie_provider._fields:
+            self.mollie_provider.write({'state': 'test', 'mollie_api_key': 'live_should_block'})
+            with self.assertRaises(UserError):
+                report.action_start_or_run_batch()
+            self.assertEqual(len(report.line_ids), 0)
+            self.assertEqual(report.last_processed_payment_id, 0)
+            self.mollie_provider.write({'state': 'test', 'mollie_api_key': 'test_mock_api_key_12345'})
+
+        api_state = {'fail_tr_06': True}
+
+        def _fake_mollie_get(model_self, method, url, **kwargs):
+            self.assertEqual(method, 'GET', "Backlog report must only ever make GET requests")
+            resp = MagicMock()
+            resp.content = b'{}'
+            if 'tr_bk_paid_01' in url:
+                resp.status_code = 200
+                resp.json.return_value = {'id': 'tr_bk_paid_01', 'status': 'paid', 'amount': {'currency': self.currency.name, 'value': '100.00'}}
+            elif 'tr_bk_fail_02' in url:
+                resp.status_code = 200
+                resp.json.return_value = {'id': 'tr_bk_fail_02', 'status': 'failed', 'amount': {'currency': self.currency.name, 'value': '50.00'}}
+            elif 'tr_bk_cb_03' in url:
+                resp.status_code = 200
+                resp.json.return_value = {
+                    'id': 'tr_bk_cb_03', 'status': 'paid',
+                    'amount': {'currency': self.currency.name, 'value': '75.00'},
+                    'amountChargedBack': {'currency': self.currency.name, 'value': '75.00'},
+                }
+            elif 'tr_bk_dup_05' in url:
+                resp.status_code = 200
+                resp.json.return_value = {'id': 'tr_bk_dup_05', 'status': 'paid', 'amount': {'currency': self.currency.name, 'value': '40.00'}}
+            elif 'tr_bk_err_06' in url:
+                if api_state['fail_tr_06']:
+                    resp.status_code = 503
+                    resp.text = 'Service unavailable'
+                else:
+                    resp.status_code = 200
+                    resp.json.return_value = {'id': 'tr_bk_err_06', 'status': 'paid', 'amount': {'currency': self.currency.name, 'value': '25.00'}}
+            elif 'tr_bk_amt_07' in url:
+                resp.status_code = 200
+                resp.json.return_value = {'id': 'tr_bk_amt_07', 'status': 'paid', 'amount': {'currency': self.currency.name, 'value': '70.00'}}
+            else:
+                resp.status_code = 200
+                resp.json.return_value = {'id': 'tr_other', 'status': 'paid', 'amount': {'currency': self.currency.name, 'value': '1.00'}}
+            return resp
+
+        # Start first batch interactively (batch_size=3), then finish via resume cron
+        with patch.object(type(self.sale_order), '_mollie_api_request', _fake_mollie_get):
+            report.action_start_or_run_batch()
+            self.assertEqual(report.state, 'in_progress')
+            for _ in range(10):
+                if report.state == 'done':
+                    break
+                Report.cron_resume_mollie_backlog_reports()
+
+        self.assertEqual(report.state, 'done')
+        # Resume cron does nothing once report is 'done'
+        with patch.object(type(self.sale_order), '_mollie_api_request') as mock_after_done:
+            Report.cron_resume_mollie_backlog_reports()
+            mock_after_done.assert_not_called()
+
+        by_pay = {l.payment_id.id: l for l in report.line_ids}
+        self.assertEqual(by_pay[p_paid.id].proposed_action, 'MARK_PAID')
+        self.assertEqual(by_pay[p_rev.id].proposed_action, 'REVERSE')
+        self.assertEqual(by_pay[p_rev.id].id_source, 'memo')
+        self.assertEqual(by_pay[p_cb.id].proposed_action, 'MANUAL_REVIEW')
+        self.assertEqual(by_pay[p_cb.id].id_source, 'single_invoice')
+        self.assertEqual(by_pay[p_multi.id].proposed_action, 'MANUAL_REVIEW')
+        self.assertEqual(by_pay[p_multi.id].id_source, 'none')
+        self.assertEqual(by_pay[p_dup1.id].proposed_action, 'MANUAL_REVIEW')
+        self.assertEqual(by_pay[p_dup1.id].reason, 'duplicate Mollie ID')
+        self.assertEqual(by_pay[p_dup2.id].proposed_action, 'MANUAL_REVIEW')
+        self.assertEqual(by_pay[p_dup2.id].reason, 'duplicate Mollie ID')
+        self.assertEqual(by_pay[p_err.id].proposed_action, 'MANUAL_REVIEW')
+        self.assertTrue(by_pay[p_err.id].is_api_error)
+        self.assertEqual(by_pay[p_amt.id].proposed_action, 'MANUAL_REVIEW')
+        self.assertIn('Amount mismatch', by_pay[p_amt.id].reason or '')
+
+        # Retry ONLY API errors without rerunning full report
+        api_state['fail_tr_06'] = False
+        with patch.object(type(self.sale_order), '_mollie_api_request', _fake_mollie_get):
+            report.action_retry_api_errors()
+        by_pay[p_err.id].invalidate_recordset()
+        self.assertEqual(by_pay[p_err.id].proposed_action, 'MARK_PAID')
+        self.assertFalse(by_pay[p_err.id].is_api_error)
+
+        # Verify strict 12-column detail CSV and separate currency-split summary CSV
+        detail_rows = list(csv.reader(io.StringIO(report._build_detail_csv_content())))
+        self.assertEqual(detail_rows[0], [
+            'payment', 'date', 'journal', 'invoice', 'amount', 'currency',
+            'Mollie ID', 'Mollie status', 'refunded amount', 'charged-back amount',
+            'proposed action', 'reason',
+        ])
+        self.assertEqual(len(detail_rows), 1 + len(report.line_ids))
+        for row in detail_rows:
+            self.assertEqual(len(row), 12)
+
+        summary_rows = list(csv.reader(io.StringIO(report._build_summary_csv_content())))
+        self.assertEqual(summary_rows[0], ['group_type', 'group_name', 'currency', 'count', 'total_amount'])
+        self.assertTrue(any(r[0] == 'proposed_action' and r[1] == 'MARK_PAID' for r in summary_rows[1:]))
+        self.assertTrue(any(r[0] == 'journal' for r in summary_rows[1:]))
+
+        # Strictly dry-run: all tested payments remain untouched in 'in_process'
+        for pay in (p_paid, p_rev, p_cb, p_multi, p_dup1, p_dup2, p_err, p_amt):
+            pay.invalidate_recordset()
+            self.assertEqual(pay.state, 'in_process')
+            self.assertFalse(pay.mollie_reversal_move_id)

@@ -20,6 +20,13 @@
                 <sheet>
                     <div class="app_settings_block">
 
+                        <div class="alert alert-warning mb16" role="alert" invisible="not mollie_journal_setup_warning">
+                            <strong>Mollie Journal Account Setup Warning</strong>
+                            <div class="mt4">
+                                <field name="mollie_journal_setup_warning" readonly="1" nolabel="1"/>
+                            </div>
+                        </div>
+
                         <!-- ── Recurring Payments Section ── -->
                         <h2>Recurring Payments</h2>
                         <div class="row mt16">

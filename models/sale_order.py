@@ -1144,6 +1144,18 @@ class SaleOrder(models.Model):
             mollie_method_code=mollie_method_code,
         )
 
+        # Read-only journal/account setup check — wrapped in savepoint + try/except so
+        # any error here can NEVER block or roll back payment processing.
+        try:
+            with self.env.cr.savepoint():
+                if tx.provider_id:
+                    tx.provider_id._mollie_check_journal_account_setup(log_warning=True)
+        except Exception as check_err:
+            _logger.warning(
+                "⚠️ Non-blocking Mollie setup check failed for order %s / payment %s: %s",
+                self.name, payment_id, check_err,
+            )
+
         # Transition transaction to done and run Odoo's standard post-processing to create & reconcile PMOLLI/...
         if tx.state != "done":
             tx._set_done()
