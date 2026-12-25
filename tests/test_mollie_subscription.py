@@ -1860,3 +1860,204 @@ class TestMollieSubscription(TransactionCase):
         self.assertFalse(line_ok.is_api_error)
         self.assertEqual(line_ok.proposed_action, 'MARK_PAID')
         self.assertTrue(line_ok.last_retry_at)
+
+    # -------------------------------------------------------------------------
+    # Tests 17-22: Register Mollie collected amount (not invoice residual)
+    # -------------------------------------------------------------------------
+    def test_collected_amount_mismatch_registers_mollie_amount_and_alerts(self):
+        """Paid: Mollie 47.71 and invoice 63.61 -> payment & tx are 47.71, invoice keeps
+        15.90 open, and exactly one 'Mollie Amount Mismatch' Finance activity exists."""
+        order, invoice = self._create_order_and_invoice(price=63.61)
+        payment_id = 'tr_collect_mis_001'
+        order.last_payment_id = payment_id
+
+        order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '47.71'},
+            'paidAt': '2026-12-20T08:00:00+00:00',
+        })
+
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        self.assertTrue(tx)
+        self.assertAlmostEqual(tx.amount, 47.71, places=2)
+        self.assertTrue(tx.payment_id)
+        self.assertAlmostEqual(tx.payment_id.amount, 47.71, places=2)
+
+        invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertAlmostEqual(invoice.amount_residual, 15.90, places=2)
+        self.assertEqual(invoice.payment_state, 'partial')
+
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', invoice.id),
+            ('summary', '=', f'Mollie Amount Mismatch: {payment_id}'),
+        ])
+        self.assertEqual(len(activities), 1)
+        self.assertEqual(activities.user_id, self.finance_user)
+
+    def test_pending_sepa_uses_collected_amount_and_pays_collected_amount(self):
+        """Pending SEPA with 48.20 and invoice 62.60 -> tx is 48.20 and stays pending;
+        when Mollie reports paid, the registered payment is 48.20."""
+        order, invoice = self._create_order_and_invoice(price=62.60)
+        payment_id = 'tr_collect_sepa_002'
+        order.last_payment_id = payment_id
+
+        order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '48.20'},
+        })
+
+        tx = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)], limit=1)
+        self.assertTrue(tx)
+        self.assertEqual(tx.state, 'pending')
+        self.assertAlmostEqual(tx.amount, 48.20, places=2)
+        self.assertFalse(tx.payment_id)
+
+        order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '48.20'},
+            'paidAt': '2026-12-23T08:00:00+00:00',
+        })
+
+        tx.invalidate_recordset()
+        invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(tx.state, 'done')
+        self.assertAlmostEqual(tx.amount, 48.20, places=2)
+        self.assertTrue(tx.payment_id)
+        self.assertAlmostEqual(tx.payment_id.amount, 48.20, places=2)
+        self.assertAlmostEqual(invoice.amount_residual, 14.40, places=2)
+
+    def test_existing_pending_tx_with_wrong_amount_is_corrected_on_paid(self):
+        """An existing pending transaction created with the wrong amount (62.60) is
+        corrected to 48.20 when Mollie reports paid."""
+        order, invoice = self._create_order_and_invoice(price=62.60)
+        payment_id = 'tr_collect_repair_003'
+        order.last_payment_id = payment_id
+
+        pm = self.mollie_provider.payment_method_ids[:1] or self.env['payment.method'].sudo().search([], limit=1)
+        tx = self.env['payment.transaction'].sudo().with_company(self.company).create({
+            'provider_id': self.mollie_provider.id,
+            'payment_method_id': pm.id,
+            'reference': f'{invoice.name} - {payment_id}',
+            'provider_reference': payment_id,
+            'amount': 62.60,
+            'currency_id': self.currency.id,
+            'partner_id': self.partner.id,
+            'operation': 'offline',
+            'mollie_subscription_order_id': order.id,
+            'invoice_ids': [(6, 0, invoice.ids)],
+        })
+        tx._set_pending()
+        self.assertEqual(tx.state, 'pending')
+        self.assertAlmostEqual(tx.amount, 62.60, places=2)
+
+        order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '48.20'},
+            'paidAt': '2026-12-23T09:00:00+00:00',
+        })
+
+        tx.invalidate_recordset()
+        invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(tx.state, 'done')
+        self.assertAlmostEqual(tx.amount, 48.20, places=2)
+        self.assertTrue(tx.payment_id)
+        self.assertAlmostEqual(tx.payment_id.amount, 48.20, places=2)
+        self.assertAlmostEqual(invoice.amount_residual, 14.40, places=2)
+
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', invoice.id),
+            ('summary', '=', f'Mollie Amount Mismatch: {payment_id}'),
+        ])
+        self.assertEqual(len(activities), 1)
+
+    def test_collected_amount_equal_marks_invoice_paid_without_mismatch_activity(self):
+        """Equal amounts -> invoice is fully paid and no mismatch activity is created."""
+        order, invoice = self._create_order_and_invoice(price=55.00)
+        payment_id = 'tr_collect_equal_004'
+        order.last_payment_id = payment_id
+
+        order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '55.00'},
+            'paidAt': '2026-12-23T10:00:00+00:00',
+        })
+
+        invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(invoice.payment_state, 'paid')
+        self.assertAlmostEqual(invoice.amount_residual, 0.0, places=2)
+
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', invoice.id),
+            ('summary', '=', f'Mollie Amount Mismatch: {payment_id}'),
+        ])
+        self.assertEqual(len(activities), 0)
+
+    def test_collected_amount_one_cent_difference_marks_paid_without_mismatch_activity(self):
+        """A 0.01 rounding difference uses invoice residual so the invoice is fully paid
+        and no mismatch activity is created."""
+        order, invoice = self._create_order_and_invoice(price=55.01)
+        payment_id = 'tr_collect_cent_005'
+        order.last_payment_id = payment_id
+
+        order._mollie_sync_payment_data(payment_id, {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '55.00'},
+            'paidAt': '2026-12-23T11:00:00+00:00',
+        })
+
+        invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(invoice.payment_state, 'paid')
+        self.assertAlmostEqual(invoice.amount_residual, 0.0, places=2)
+
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', invoice.id),
+            ('summary', '=', f'Mollie Amount Mismatch: {payment_id}'),
+        ])
+        self.assertEqual(len(activities), 0)
+
+    def test_duplicate_paid_webhook_on_mismatched_payment_is_idempotent(self):
+        """A duplicate paid webhook on a mismatched (partially paid) invoice creates
+        no second payment and no second mismatch activity."""
+        order, invoice = self._create_order_and_invoice(price=63.61)
+        payment_id = 'tr_collect_dup_006'
+        order.last_payment_id = payment_id
+        payload = {
+            'id': payment_id,
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name, 'value': '47.71'},
+            'paidAt': '2026-12-23T12:00:00+00:00',
+        }
+
+        order._mollie_sync_payment_data(payment_id, payload)
+        order._mollie_sync_payment_data(payment_id, payload)
+
+        payments = self.env['account.payment'].search([('mollie_payment_id', '=', payment_id)])
+        txs = self.env['payment.transaction'].search([('provider_reference', '=', payment_id)])
+        activities = self.env['mail.activity'].search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', invoice.id),
+            ('summary', '=', f'Mollie Amount Mismatch: {payment_id}'),
+        ])
+        invoice.invalidate_recordset(['payment_state', 'amount_residual'])
+        self.assertEqual(len(payments), 1)
+        self.assertEqual(len(txs), 1)
+        self.assertAlmostEqual(payments.amount, 47.71, places=2)
+        self.assertAlmostEqual(invoice.amount_residual, 15.90, places=2)
+        self.assertEqual(len(activities), 1)

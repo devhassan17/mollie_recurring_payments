@@ -876,6 +876,48 @@ class SaleOrder(models.Model):
             ref = f"{base_ref} ({counter})"
         return ref
 
+    def _mollie_get_tx_amount(self, amount_value, invoice=None):
+        """Amount to register in Odoo = what Mollie really collected.
+
+        The invoice residual is only used when Mollie's amount is unknown, or when
+        both differ by a rounding cent or two."""
+        self.ensure_one()
+        residual = invoice.amount_residual if invoice else 0.0
+        if not amount_value:
+            return residual if residual > 0 else (invoice.amount_total if invoice else self.amount_total)
+        if residual > 0 and float_compare(abs(residual - amount_value), 0.02, precision_digits=2) <= 0:
+            return residual
+        return amount_value
+
+    def _mollie_alert_amount_mismatch(self, payment_id, amount_value, invoice):
+        """Tell Finance when Mollie's amount differs from the open invoice amount.
+        Must never block or roll back payment processing."""
+        self.ensure_one()
+        if not invoice or not amount_value or invoice.amount_residual <= 0:
+            return
+        residual = invoice.amount_residual
+        if float_compare(abs(residual - amount_value), 0.02, precision_digits=2) <= 0:
+            return
+        currency = invoice.currency_id.name or "EUR"
+        _logger.warning(
+            "Mollie payment %s is %.2f but invoice %s has %.2f open (order %s).",
+            payment_id, amount_value, invoice.name, residual, self.name,
+        )
+        try:
+            with self.env.cr.savepoint():
+                self._mollie_schedule_finance_activity(
+                    invoice,
+                    summary=f"Mollie Amount Mismatch: {payment_id}",
+                    note=(
+                        f"<p>Mollie payment <b>{payment_id}</b> for subscription <b>{self.name}</b> is "
+                        f"<b>{amount_value:.2f} {currency}</b>, but invoice <b>{invoice.name}</b> has "
+                        f"<b>{residual:.2f} {currency}</b> open.</p>"
+                        f"<p>Only the Mollie amount is registered. Please check the invoice.</p>"
+                    ),
+                )
+        except Exception:
+            _logger.exception("Could not create the Mollie amount mismatch activity for %s", payment_id)
+
     def _mollie_find_or_create_transaction(self, payment_id, amount_value, invoice=None, mollie_method_code=None):
         """
         Idempotently find or create a payment.transaction for a Mollie renewal payment.
@@ -894,6 +936,13 @@ class SaleOrder(models.Model):
 
         if tx:
             write_vals = {"mollie_last_checked_at": fields.Datetime.now()}
+            if tx.state in ("draft", "pending"):
+                # Repair open transactions that were created with the invoice amount
+                tx_invoice = invoice or tx.invoice_ids[:1]
+                collected = self._mollie_get_tx_amount(amount_value, invoice=tx_invoice)
+                if float_compare(tx.amount, collected, precision_digits=2) != 0:
+                    write_vals["amount"] = collected
+                self._mollie_alert_amount_mismatch(payment_id, amount_value, tx_invoice)
             if not tx.mollie_subscription_order_id:
                 write_vals["mollie_subscription_order_id"] = self.id
             if invoice and invoice not in tx.invoice_ids:
@@ -927,11 +976,8 @@ class SaleOrder(models.Model):
         if not payment_method:
             raise UserError(_("No payment.method record found for Mollie provider '%s'.", provider.name))
 
-        tx_amount = (
-            invoice.amount_residual
-            if (invoice and invoice.amount_residual and invoice.amount_residual > 0)
-            else (amount_value or (invoice.amount_total if invoice else self.amount_total))
-        )
+        tx_amount = self._mollie_get_tx_amount(amount_value, invoice=invoice)
+        self._mollie_alert_amount_mismatch(payment_id, amount_value, invoice)
         tx_currency = (invoice.currency_id if invoice else False) or self.currency_id
         reference = self._mollie_build_unique_tx_reference(payment_id, invoice=invoice)
 
