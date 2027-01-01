@@ -610,7 +610,8 @@ class TestMollieStep2(TransactionCase):
         )
 
         inv = self._create_draft_invoice(self.order)
-        with patch.object(type(self.order), '_get_mollie_provider', return_value=no_method_provider), \
+        with patch.object(type(no_method_provider), '_ensure_payment_method_line', return_value=None, create=True), \
+             patch.object(type(self.order), '_get_mollie_provider', return_value=no_method_provider), \
              patch.object(type(self.order), '_mollie_api_request') as mock_api:
             self.order._process_auto_invoice(inv)
         mock_api.assert_not_called()

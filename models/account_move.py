@@ -73,6 +73,13 @@ class AccountMove(models.Model):
         readonly=True,
         help="Set to True once the 24-hour unresolved Finance activity has been created for the current charge_ref.",
     )
+    mollie_send_attempt_at = fields.Datetime(
+        string="Mollie Send Attempt At",
+        index=True,
+        copy=False,
+        readonly=True,
+        help="Last time Step 3 recovery attempted to email this posted invoice via _process_invoices_to_send.",
+    )
 
     mollie_last_payment_status = fields.Char(
         string="Mollie Last Payment Status",

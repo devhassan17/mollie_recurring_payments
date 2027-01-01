@@ -198,6 +198,17 @@ class TestMollieStep3(TransactionCase):
 
         self.order = self._create_subscription_order()
 
+        # Default mock for _process_invoices_to_send so tests never send real emails
+        def _default_mock_send(order_self, invoices):
+            if 'is_move_sent' in invoices._fields:
+                invoices.sudo().write({'is_move_sent': True})
+
+        send_patcher = patch.object(
+            type(self.order), '_process_invoices_to_send', _default_mock_send, create=True
+        )
+        send_patcher.start()
+        self.addCleanup(send_patcher.stop)
+
     def _create_subscription_order(self, partner=None, price=40.0):
         partner = partner or self.partner
         vals = {
@@ -259,7 +270,7 @@ class TestMollieStep3(TransactionCase):
         return resp
 
     # -------------------------------------------------------------------------
-    # 1. Switch OFF: Pass 3 does NOT run on left-behind drafts (never initiates new charge)
+    # 1. Part 1.2: Switch OFF and left-behind draft -> HOLD blocked, 1 activity, no POST
     # -------------------------------------------------------------------------
     def test_switch_off_does_not_charge_left_behind_drafts(self):
         self.env['ir.config_parameter'].sudo().set_param(
@@ -277,6 +288,14 @@ class TestMollieStep3(TransactionCase):
         mock_api.assert_not_called()
         self.assertEqual(inv.state, 'draft')
         self.assertFalse(inv.mollie_charge_state)
+        self.assertEqual(self.order.mollie_hold_reason, 'blocked')
+        self.assertEqual(self.order.mollie_hold_note, 'New renewal flow is OFF, this draft was not charged')
+        acts = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', self.order.id),
+            ('summary', '=', f'Mollie Renewal Hold (blocked): {self.order.name}'),
+        ])
+        self.assertEqual(len(acts), 1)
 
     # -------------------------------------------------------------------------
     # 2. Accepted draft charged yesterday -> posted with Monta context & yesterday date
@@ -1353,5 +1372,105 @@ class TestMollieStep3(TransactionCase):
         ])
         self.assertEqual(len(remaining_order_acts), 0)
         self.assertEqual(len(remaining_inv_acts), 0)
+
+    # -------------------------------------------------------------------------
+    # 24. Part 1.1: Recovery calls _process_invoices_to_send once; 2nd run skips; error does not stop run
+    # -------------------------------------------------------------------------
+    def test_recovered_invoice_emailed_once_and_error_does_not_stop_run(self):
+        old_dt = fields.Datetime.now() - datetime.timedelta(hours=1)
+        inv_ok = self._create_draft_invoice(
+            self.order, create_dt=old_dt,
+            mollie_charge_state='accepted',
+            mollie_payment_id='tr_step3_send_ok',
+            mollie_charge_started_at=old_dt,
+            mollie_charge_attempt=1,
+            mollie_charge_ref='sendok-1',
+        )
+        order_err = self._create_subscription_order()
+        inv_err = self._create_draft_invoice(
+            order_err, create_dt=old_dt,
+            mollie_charge_state='accepted',
+            mollie_payment_id='tr_step3_send_err',
+            mollie_charge_started_at=old_dt,
+            mollie_charge_attempt=1,
+            mollie_charge_ref='senderr-1',
+        )
+        # Crashed already-posted invoice with is_move_sent = False (Pass 6)
+        order_p6 = self._create_subscription_order()
+        inv_p6 = self._create_draft_invoice(
+            order_p6, create_dt=old_dt,
+            mollie_charge_state='accepted',
+            mollie_payment_id='tr_step3_send_p6',
+            mollie_charge_started_at=old_dt,
+            mollie_charge_attempt=1,
+            mollie_charge_ref='sendp6-1',
+        )
+        inv_p6.action_post()
+        tx_p6 = order_p6._mollie_find_or_create_transaction(
+            'tr_step3_send_p6', 40.0, invoice=inv_p6, mollie_method_code='directdebit',
+        )
+        tx_p6._set_pending()
+        if 'is_move_sent' in inv_p6._fields:
+            inv_p6.sudo().write({'is_move_sent': False})
+
+        sent_ids = []
+
+        def _fake_send(order_self, invoices):
+            for m in invoices:
+                sent_ids.append(m.id)
+                if m.id == inv_err.id:
+                    raise RuntimeError('SMTP down')
+                if 'is_move_sent' in m._fields:
+                    m.sudo().write({'is_move_sent': True})
+
+        def _fake_get(order_self, method, url, **kwargs):
+            pid = 'tr_step3_send_ok' if 'tr_step3_send_ok' in url else 'tr_step3_send_err'
+            target_inv = inv_ok if pid == 'tr_step3_send_ok' else inv_err
+            return self._mock_http_response(200, {
+                'id': pid, 'status': 'pending', 'method': 'directdebit',
+                'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+                'metadata': {'invoice_id': target_inv.id},
+            })
+
+        with patch.object(type(self.order), '_mollie_api_request', _fake_get), \
+             patch.object(type(self.order), '_process_invoices_to_send', _fake_send, create=True):
+            self.env['sale.order']._mollie_recover_renewals()
+            # Second run immediately after: none of the 3 invoices should be retried within 1 hour
+            self.env['sale.order']._mollie_recover_renewals()
+
+        self.assertEqual(inv_ok.state, 'posted')
+        self.assertEqual(inv_err.state, 'posted')
+        self.assertEqual(sent_ids.count(inv_ok.id), 1)
+        self.assertEqual(sent_ids.count(inv_err.id), 1)
+        self.assertEqual(sent_ids.count(inv_p6.id), 1)
+
+    # -------------------------------------------------------------------------
+    # 25. Part 1.3: Same hold again with new retry_date saves new date without new note
+    # -------------------------------------------------------------------------
+    def test_same_hold_with_new_retry_date_updates_date_without_new_note(self):
+        today = fields.Date.today()
+        d1 = today + datetime.timedelta(days=3)
+        d2 = today + datetime.timedelta(days=7)
+        inv = self._create_draft_invoice(self.order)
+
+        self.order._mollie_put_on_hold(inv, 'refused', 'Card declined', retry_date=d1)
+        self.assertEqual(self.order.mollie_retry_date, d1)
+        first_since = self.order.mollie_hold_since
+
+        # Same reason + same note, new retry date -> date updated, NO new chatter note
+        self.order._mollie_put_on_hold(inv, 'refused', 'Card declined', retry_date=d2)
+        self.assertEqual(self.order.mollie_retry_date, d2)
+        self.assertEqual(self.order.mollie_hold_since, first_since)
+
+        # Same reason + same note, retry_date=False (e.g. 2nd refusal) -> cleared to False, NO new note
+        self.order._mollie_put_on_hold(inv, 'refused', 'Card declined', retry_date=False)
+        self.assertFalse(self.order.mollie_retry_date)
+        self.assertEqual(self.order.mollie_hold_since, first_since)
+
+        notes = self.order.message_ids.filtered(
+            lambda m: 'Mollie renewal placed on hold (refused)' in str(m.body or '')
+        )
+        self.assertEqual(len(notes), 1)
+
 
 

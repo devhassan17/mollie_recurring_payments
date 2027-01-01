@@ -492,10 +492,15 @@ class SaleOrder(models.Model):
             for order in self
         )
         if already_same_hold:
-            if "payment_exception" in self._fields:
-                missing_exc = self.filtered(lambda o: not o.payment_exception)
-                if missing_exc:
-                    missing_exc.sudo().write({"payment_exception": True})
+            new_retry = retry_date or False
+            for order in self:
+                patch_vals = {}
+                if "payment_exception" in order._fields and not order.payment_exception:
+                    patch_vals["payment_exception"] = True
+                if order.mollie_retry_date != new_retry:
+                    patch_vals["mollie_retry_date"] = new_retry
+                if patch_vals:
+                    order.sudo().write(patch_vals)
             return
 
         hold_vals = {
@@ -1751,6 +1756,58 @@ class SaleOrder(models.Model):
     # -------------------------------------------------------------------------
     # Step 3: Crash & Unknown-Answer Recovery
     # -------------------------------------------------------------------------
+    def _mollie_send_recovered_invoice(self, invoice, auto_commit=None):
+        """
+        Send a recovered posted invoice using Odoo's standard _process_invoices_to_send(invoice)
+        when is_move_sent is still False. Retries at most once per hour on error and never raises.
+        Does not alter any email settings or templates.
+        """
+        if auto_commit is None:
+            auto_commit = not bool(config['test_enable'] or config['test_file'])
+        if not invoice or invoice.state != "posted":
+            return False
+        if "is_move_sent" in invoice._fields and invoice.is_move_sent:
+            return False
+
+        now = fields.Datetime.now()
+        if invoice.mollie_send_attempt_at and invoice.mollie_send_attempt_at > now - datetime.timedelta(hours=1):
+            return False
+
+        send_method = getattr(self, "_process_invoices_to_send", None)
+        if not send_method:
+            return False
+
+        try:
+            if auto_commit:
+                invoice.sudo().write({"mollie_send_attempt_at": now})
+                send_method(invoice)
+                self._mollie_commit_cursor(True)
+            else:
+                with self.env.cr.savepoint():
+                    invoice.sudo().write({"mollie_send_attempt_at": now})
+                    send_method(invoice)
+            return True
+        except Exception as send_err:
+            _logger.warning(
+                "⚠️ Failed to send recovered invoice %s via _process_invoices_to_send: %s",
+                self._mollie_format_move_label(invoice), send_err,
+            )
+            if auto_commit:
+                self.env.cr.rollback()
+                self.env.invalidate_all()
+            try:
+                def _mark_send_attempt():
+                    invoice.sudo().write({"mollie_send_attempt_at": now})
+                self._mollie_save_post_charge_result(
+                    _mark_send_attempt,
+                    auto_commit=auto_commit,
+                    payment_id=invoice.mollie_payment_id,
+                    charge_ref=invoice.mollie_charge_ref,
+                )
+            except Exception:
+                pass
+            return False
+
     def _mollie_close_open_activities(self, invoice=None, feedback="Solved automatically"):
         """
         Mark open Mollie renewal Finance activities on `self` (sale.order) and `invoice`
@@ -2280,6 +2337,12 @@ class SaleOrder(models.Model):
                 self._mollie_schedule_recovery_posting_failed_activity(
                     orders, invoice, post_err, auto_commit=auto_commit,
                 )
+                return
+
+            # Part 1.1: Send recovered posted invoice once via standard _process_invoices_to_send
+            invoice.invalidate_recordset(["state", "is_move_sent", "mollie_send_attempt_at"])
+            if invoice.state == "posted":
+                orders._mollie_send_recovered_invoice(invoice, auto_commit=auto_commit)
             return
 
         # Any other unexpected status (e.g. charged_back) -> keep HOLD unknown with payment_id saved
@@ -2590,126 +2653,146 @@ class SaleOrder(models.Model):
                     self.env.invalidate_all()
 
         # ---------------------------------------------------------------------
-        # Pass 3: Left-behind automatic renewal drafts (ONLY when switch is ON;
-        # excludes orders on hold in the SQL query itself BEFORE LIMIT — Bug 5)
+        # Pass 3: Left-behind automatic renewal drafts (excludes orders on hold in SQL BEFORE LIMIT)
+        # - Switch ON: charge if safety checks pass, then send via _process_invoices_to_send.
+        # - Switch OFF (Part 1.2): never charge; place on HOLD blocked with Finance activity.
         # ---------------------------------------------------------------------
-        if switch_on:
-            self.env.flush_all()
-            self.env.cr.execute(
-                """
-                SELECT m.id
-                FROM account_move m
-                WHERE m.state = 'draft'
-                  AND m.mollie_renewal_draft = TRUE
-                  AND m.mollie_charge_state IS NULL
-                  AND m.mollie_payment_id IS NULL
-                  AND m.create_date <= %s
-                  AND m.company_id IN %s
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM account_move_line aml
-                      JOIN sale_order_line_invoice_rel rel ON rel.invoice_line_id = aml.id
-                      JOIN sale_order_line sol ON sol.id = rel.order_line_id
-                      JOIN sale_order so ON so.id = sol.order_id
-                      WHERE aml.move_id = m.id
-                        AND so.mollie_hold_reason IS NOT NULL
-                  )
-                ORDER BY m.mollie_recovery_checked_at ASC NULLS FIRST,
-                         m.create_date ASC,
-                         m.id ASC
-                LIMIT %s
-                """,
-                (cutoff_10m, company_tuple, MOLLIE_RECOVERY_BATCH_LIMIT),
-            )
-            left_behind_ids = [r[0] for r in self.env.cr.fetchall()]
-            left_behind_drafts = AccountMove.browse(left_behind_ids)
-            today_start = datetime.datetime.combine(today, datetime.time.min)
+        self.env.flush_all()
+        self.env.cr.execute(
+            """
+            SELECT m.id
+            FROM account_move m
+            WHERE m.state = 'draft'
+              AND m.mollie_renewal_draft = TRUE
+              AND m.mollie_charge_state IS NULL
+              AND m.mollie_payment_id IS NULL
+              AND m.create_date <= %s
+              AND m.company_id IN %s
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM account_move_line aml
+                  JOIN sale_order_line_invoice_rel rel ON rel.invoice_line_id = aml.id
+                  JOIN sale_order_line sol ON sol.id = rel.order_line_id
+                  JOIN sale_order so ON so.id = sol.order_id
+                  WHERE aml.move_id = m.id
+                    AND so.mollie_hold_reason IS NOT NULL
+              )
+            ORDER BY m.mollie_recovery_checked_at ASC NULLS FIRST,
+                     m.create_date ASC,
+                     m.id ASC
+            LIMIT %s
+            """,
+            (cutoff_10m, company_tuple, MOLLIE_RECOVERY_BATCH_LIMIT),
+        )
+        left_behind_ids = [r[0] for r in self.env.cr.fetchall()]
+        left_behind_drafts = AccountMove.browse(left_behind_ids)
+        today_start = datetime.datetime.combine(today, datetime.time.min)
 
-            for invoice in left_behind_drafts:
+        for invoice in left_behind_drafts:
+            try:
+                orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
+                if not orders:
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+                    continue
+                if any(o.mollie_hold_reason for o in orders):
+                    continue
+
                 try:
-                    orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
-                    if not orders:
-                        self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
-                        continue
-                    if any(o.mollie_hold_reason for o in orders):
-                        continue
-
-                    try:
-                        move_row = orders._mollie_lock_orders_and_invoice(invoice)
-                    except psycopg2.errors.LockNotAvailable:
-                        _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — row locked.", invoice.id)
-                        continue
-
-                    invoice.invalidate_recordset([
-                        "state", "mollie_charge_state", "mollie_charge_attempt", "mollie_payment_id", "mollie_renewal_draft",
-                    ])
-                    orders.invalidate_recordset(["mollie_hold_reason", "next_invoice_date", "mollie_last_charged_date"])
-
-                    if (
-                        not move_row
-                        or move_row[1] != "draft"
-                        or move_row[2]
-                        or move_row[4]
-                        or not invoice.mollie_renewal_draft
-                        or any(o.mollie_hold_reason for o in orders)
-                    ):
-                        continue
-
-                    db_attempt = move_row[3] or 0
-                    block_msg = None
-                    if db_attempt >= MOLLIE_MAX_CHARGE_ATTEMPTS:
-                        block_msg = f"Maximum {MOLLIE_MAX_CHARGE_ATTEMPTS} Mollie charge attempts reached for {self._mollie_format_move_label(invoice)}."
-                    elif invoice.create_date and invoice.create_date <= cutoff_3d:
-                        block_msg = f"Left-behind renewal draft {self._mollie_format_move_label(invoice)} is older than {MOLLIE_RECOVERY_MAX_DRAFT_AGE_DAYS} days; Finance review required."
-                    elif "next_invoice_date" in orders._fields and any(
-                        o.next_invoice_date and o.next_invoice_date > today for o in orders
-                    ):
-                        block_msg = "Subscription next_invoice_date is already in the future; period already renewed."
-                    else:
-                        for order in orders:
-                            other_posted_today = AccountMove.search([
-                                ("id", "!=", invoice.id),
-                                ("state", "=", "posted"),
-                                ("mollie_charge_state", "=", "accepted"),
-                                ("mollie_charge_started_at", ">=", today_start),
-                                ("invoice_line_ids.sale_line_ids.order_id", "=", order.id),
-                            ], limit=1)
-                            if other_posted_today:
-                                block_msg = (
-                                    f"Order {order.name} already has posted Mollie renewal invoice "
-                                    f"{self._mollie_format_move_label(other_posted_today)} charged today."
-                                )
-                                break
-
-                    if block_msg:
-                        def _hold_left_behind_blocked():
-                            invoice.sudo().write({"mollie_recovery_checked_at": now})
-                            orders._mollie_put_on_hold(invoice, "blocked", block_msg, retry_date=False)
-
-                        self._mollie_save_post_charge_result(
-                            _hold_left_behind_blocked, auto_commit=auto_commit,
-                        )
-                        continue
-
-                    # Requirement 4: left-behind draft charged NOW gets monta_renewal_run_started_utc = now!
-                    run_now = fields.Datetime.now()
-                    ctx = {
-                        "recurring_automatic": True,
-                        "monta_renewal_run": True,
-                        "monta_renewal_run_started_utc": run_now,
-                    }
-                    orders.with_context(**ctx)._process_auto_invoice(invoice.with_context(**ctx))
-                    self._mollie_commit_cursor(auto_commit)
+                    move_row = orders._mollie_lock_orders_and_invoice(invoice)
                 except psycopg2.errors.LockNotAvailable:
-                    _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — lock conflict during processing.", invoice.id)
-                    if auto_commit:
-                        self.env.cr.rollback()
-                        self.env.invalidate_all()
-                except Exception as err:
-                    _logger.exception("⚠️ Recovery Pass 3 unexpected error for invoice %s: %s", invoice.id, err)
-                    if auto_commit:
-                        self.env.cr.rollback()
-                        self.env.invalidate_all()
+                    _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — row locked.", invoice.id)
+                    continue
+
+                invoice.invalidate_recordset([
+                    "state", "mollie_charge_state", "mollie_charge_attempt", "mollie_payment_id", "mollie_renewal_draft",
+                ])
+                orders.invalidate_recordset(["mollie_hold_reason", "next_invoice_date", "mollie_last_charged_date"])
+
+                if (
+                    not move_row
+                    or move_row[1] != "draft"
+                    or move_row[2]
+                    or move_row[4]
+                    or not invoice.mollie_renewal_draft
+                    or any(o.mollie_hold_reason for o in orders)
+                ):
+                    continue
+
+                if not switch_on:
+                    def _hold_left_behind_switch_off():
+                        invoice.sudo().write({"mollie_recovery_checked_at": now})
+                        orders._mollie_put_on_hold(
+                            invoice,
+                            "blocked",
+                            "New renewal flow is OFF, this draft was not charged",
+                            retry_date=False,
+                        )
+
+                    self._mollie_save_post_charge_result(
+                        _hold_left_behind_switch_off, auto_commit=auto_commit,
+                    )
+                    continue
+
+                db_attempt = move_row[3] or 0
+                block_msg = None
+                if db_attempt >= MOLLIE_MAX_CHARGE_ATTEMPTS:
+                    block_msg = f"Maximum {MOLLIE_MAX_CHARGE_ATTEMPTS} Mollie charge attempts reached for {self._mollie_format_move_label(invoice)}."
+                elif invoice.create_date and invoice.create_date <= cutoff_3d:
+                    block_msg = f"Left-behind renewal draft {self._mollie_format_move_label(invoice)} is older than {MOLLIE_RECOVERY_MAX_DRAFT_AGE_DAYS} days; Finance review required."
+                elif "next_invoice_date" in orders._fields and any(
+                    o.next_invoice_date and o.next_invoice_date > today for o in orders
+                ):
+                    block_msg = "Subscription next_invoice_date is already in the future; period already renewed."
+                else:
+                    for order in orders:
+                        other_posted_today = AccountMove.search([
+                            ("id", "!=", invoice.id),
+                            ("state", "=", "posted"),
+                            ("mollie_charge_state", "=", "accepted"),
+                            ("mollie_charge_started_at", ">=", today_start),
+                            ("invoice_line_ids.sale_line_ids.order_id", "=", order.id),
+                        ], limit=1)
+                        if other_posted_today:
+                            block_msg = (
+                                f"Order {order.name} already has posted Mollie renewal invoice "
+                                f"{self._mollie_format_move_label(other_posted_today)} charged today."
+                            )
+                            break
+
+                if block_msg:
+                    def _hold_left_behind_blocked():
+                        invoice.sudo().write({"mollie_recovery_checked_at": now})
+                        orders._mollie_put_on_hold(invoice, "blocked", block_msg, retry_date=False)
+
+                    self._mollie_save_post_charge_result(
+                        _hold_left_behind_blocked, auto_commit=auto_commit,
+                    )
+                    continue
+
+                # Requirement 4: left-behind draft charged NOW gets monta_renewal_run_started_utc = now!
+                run_now = fields.Datetime.now()
+                ctx = {
+                    "recurring_automatic": True,
+                    "monta_renewal_run": True,
+                    "monta_renewal_run_started_utc": run_now,
+                }
+                orders.with_context(**ctx)._process_auto_invoice(invoice.with_context(**ctx))
+                self._mollie_commit_cursor(auto_commit)
+
+                # Part 1.1: Send newly posted left-behind renewal invoice via standard _process_invoices_to_send
+                invoice.invalidate_recordset(["state", "is_move_sent", "mollie_send_attempt_at"])
+                if invoice.state == "posted":
+                    orders._mollie_send_recovered_invoice(invoice, auto_commit=auto_commit)
+            except psycopg2.errors.LockNotAvailable:
+                _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — lock conflict during processing.", invoice.id)
+                if auto_commit:
+                    self.env.cr.rollback()
+                    self.env.invalidate_all()
+            except Exception as err:
+                _logger.exception("⚠️ Recovery Pass 3 unexpected error for invoice %s: %s", invoice.id, err)
+                if auto_commit:
+                    self.env.cr.rollback()
+                    self.env.invalidate_all()
 
         # ---------------------------------------------------------------------
         # Pass 4: Posted new-flow invoice (within 48h, newest on order) with payment_exception still True
@@ -3006,6 +3089,40 @@ class SaleOrder(models.Model):
                 if auto_commit:
                     self.env.cr.rollback()
                     self.env.invalidate_all()
+
+        # ---------------------------------------------------------------------
+        # Pass 6 (Part 1.1): Posted accepted invoices (10 min .. 48h old) with is_move_sent = False
+        # Filtered directly in search (limit 50), retries at most once per hour on error.
+        # ---------------------------------------------------------------------
+        if "is_move_sent" in AccountMove._fields:
+            unsent_domain = company_domain + [
+                ("state", "=", "posted"),
+                ("mollie_charge_state", "=", "accepted"),
+                ("is_move_sent", "=", False),
+                ("mollie_charge_started_at", "<=", cutoff_10m),
+                ("mollie_charge_started_at", ">=", cutoff_48h),
+                "|",
+                    ("mollie_send_attempt_at", "=", False),
+                    ("mollie_send_attempt_at", "<=", cutoff_1h),
+            ]
+            unsent_invoices = AccountMove.search(
+                unsent_domain,
+                order="mollie_send_attempt_at asc nulls first, mollie_charge_started_at asc, id asc",
+                limit=MOLLIE_RECOVERY_BATCH_LIMIT,
+            )
+            for invoice in unsent_invoices:
+                try:
+                    orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
+                    if not orders:
+                        invoice.sudo().write({"mollie_send_attempt_at": now})
+                        self._mollie_commit_cursor(auto_commit)
+                        continue
+                    orders._mollie_send_recovered_invoice(invoice, auto_commit=auto_commit)
+                except Exception as err:
+                    _logger.exception("⚠️ Recovery Pass 6 unexpected error for invoice %s: %s", invoice.id, err)
+                    if auto_commit:
+                        self.env.cr.rollback()
+                        self.env.invalidate_all()
 
         return True
 
