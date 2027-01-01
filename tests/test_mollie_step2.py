@@ -593,14 +593,15 @@ class TestMollieStep2(TransactionCase):
             'company_id': self.company.id,
             'default_account_id': self.mollie_account.id,
         })
-        no_method_provider = self.env['payment.provider'].create({
-            'name': 'Step2 No Method Line Provider',
-            'code': 'mollie',
-            'state': 'test',
-            'company_id': self.company.id,
-            'journal_id': empty_journal.id,
-            'mollie_api_key': 'test_step2_mock_key',
-        })
+        with patch.object(type(self.env['payment.provider']), '_toggle_post_processing_cron', return_value=None, create=True):
+            no_method_provider = self.env['payment.provider'].create({
+                'name': 'Step2 No Method Line Provider',
+                'code': 'mollie',
+                'state': 'test',
+                'company_id': self.company.id,
+                'journal_id': empty_journal.id,
+                'mollie_api_key': 'test_step2_mock_key',
+            })
         self.env.cr.execute(
             "DELETE FROM account_payment_method_line WHERE payment_provider_id = %s",
             (no_method_provider.id,),

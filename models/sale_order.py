@@ -247,7 +247,14 @@ class SaleOrder(models.Model):
 
     def _compute_mollie_held_invoice_info(self):
         for order in self:
-            draft = order.invoice_ids.filtered(lambda m: m.state == "draft").sorted("id", reverse=True)[:1]
+            draft = order.invoice_ids.filtered(
+                lambda m: (
+                    m.state == "draft"
+                    and m.mollie_renewal_draft
+                    and m.move_type == "out_invoice"
+                    and not m.mollie_charge_finished
+                )
+            ).sorted("id", reverse=True)[:1]
             order.mollie_held_invoice_id = draft
             order.mollie_held_invoice_amount = draft.amount_total if draft else 0.0
             order.mollie_held_charge_state = draft.mollie_charge_state if draft else False
@@ -306,25 +313,39 @@ class SaleOrder(models.Model):
                                 "mollie_refused_count": 0,
                             })
                     elif new_st in ("6_churn", "5_renewed") and old_st != new_st:
-                        # Closed: if drafts have empty or refused state, safely delete & clear hold;
-                        # if started/accepted/unknown, change nothing (recovery finishes it).
-                        drafts = order.invoice_ids.filtered(lambda m: m.state == "draft")
+                        # Closed: NEVER commit, rollback, or call Mollie inside write().
+                        # Only touch our own renewal drafts (mollie_renewal_draft=True, out_invoice,
+                        # not mollie_charge_finished). If any has started/accepted/unknown, leave
+                        # everything to recovery; if empty or refused, delete & clear in this tx.
+                        drafts = order.invoice_ids.filtered(
+                            lambda m: (
+                                m.state == "draft"
+                                and m.mollie_renewal_draft
+                                and m.move_type == "out_invoice"
+                                and not m.mollie_charge_finished
+                            )
+                        )
                         if not any(d.mollie_charge_state in ("started", "accepted", "unknown") for d in drafts):
+                            all_orders = order | drafts.invoice_line_ids.mapped("sale_line_ids.order_id") if drafts else order
+                            note_lines = [
+                                f"Deleted held draft #{d.id} (amount={d.amount_total:.2f}, "
+                                f"payment_id={d.mollie_payment_id or 'none'}, "
+                                f"charge_ref={d.mollie_charge_ref or 'none'}, reason=subscription closed)."
+                                for d in drafts
+                            ]
+                            note_body = "\n".join(note_lines) if note_lines else "Mollie hold cleared because subscription was closed."
                             if drafts:
-                                order._mollie_safe_delete_held_drafts(
-                                    drafts=drafts,
-                                    reason_label="subscription closed",
-                                    clear_hold=True,
-                                    reset_refused_count=True,
-                                    clear_payment_exception=True,
-                                )
-                            else:
-                                order._mollie_clear_hold_fields(reset_refused_count=True, clear_payment_exception=True)
-                                order._mollie_close_open_activities()
+                                drafts.with_context(mollie_internal_draft_op=True).sudo().unlink()
+                            all_orders._mollie_clear_hold_fields(
+                                reset_refused_count=True,
+                                clear_payment_exception=True,
+                            )
+                            all_orders._mollie_close_open_activities()
+                            for target_order in all_orders:
                                 try:
                                     with self.env.cr.savepoint():
-                                        order.sudo().message_post(
-                                            body="Mollie hold cleared because subscription was closed.",
+                                        target_order.sudo().message_post(
+                                            body=note_body,
                                             subtype_xmlid="mail.mt_note",
                                         )
                                 except Exception:
@@ -1971,6 +1992,7 @@ class SaleOrder(models.Model):
         inv_ctx = invoice.with_context(**extra_ctx)
 
         res = super(SaleOrder, orders_ctx)._process_auto_invoice(inv_ctx)
+        invoice.with_context(mollie_internal_draft_op=True).sudo().write({"mollie_charge_finished": True})
         self._mollie_clear_hold_fields(reset_refused_count=True, clear_payment_exception=True)
         self._mollie_close_open_activities(invoice=invoice)
         self._mollie_commit_cursor(auto_commit)  # Commit #3
@@ -2088,6 +2110,7 @@ class SaleOrder(models.Model):
         """
         prefixes = (
             "Mollie Renewal Hold (",
+            "Mollie Renewal 2nd Refusal",
             "Mollie Recovery Posting Failed",
             "Mollie Renewal Unresolved",
             "Mollie Post-Charge Finalization Failed",
@@ -2660,6 +2683,7 @@ class SaleOrder(models.Model):
         accepted_domain = company_domain + [
             ("state", "=", "draft"),
             ("mollie_charge_state", "=", "accepted"),
+            ("mollie_charge_finished", "=", False),
             "|",
                 ("mollie_charge_started_at", "<=", cutoff_10m),
                 "&", ("mollie_charge_started_at", "=", False), ("create_date", "<=", cutoff_10m),
@@ -2727,6 +2751,7 @@ class SaleOrder(models.Model):
             FROM account_move m
             WHERE m.state = 'draft'
               AND m.mollie_charge_state IN ('started', 'unknown')
+              AND NOT COALESCE(m.mollie_charge_finished, FALSE)
               AND m.company_id IN %s
               AND (
                   m.mollie_charge_started_at <= %s
@@ -2925,6 +2950,7 @@ class SaleOrder(models.Model):
             FROM account_move m
             WHERE m.state = 'draft'
               AND m.mollie_renewal_draft = TRUE
+              AND NOT COALESCE(m.mollie_charge_finished, FALSE)
               AND m.mollie_charge_state IS NULL
               AND m.mollie_payment_id IS NULL
               AND m.create_date <= %s
@@ -3359,6 +3385,7 @@ class SaleOrder(models.Model):
             unsent_domain = company_domain + [
                 ("state", "=", "posted"),
                 ("mollie_charge_state", "=", "accepted"),
+                ("mollie_charge_finished", "=", False),
                 ("is_move_sent", "=", False),
                 ("mollie_charge_started_at", "<=", cutoff_10m),
                 ("mollie_charge_started_at", ">=", cutoff_48h),
@@ -3419,9 +3446,24 @@ class SaleOrder(models.Model):
             auto_commit = not bool(config['test_enable'] or config['test_file'])
 
         if drafts is None:
-            drafts = self.invoice_ids.filtered(lambda m: m.state == "draft")
+            drafts = self.invoice_ids.filtered(
+                lambda m: (
+                    m.state == "draft"
+                    and m.mollie_renewal_draft
+                    and m.move_type == "out_invoice"
+                    and not m.mollie_charge_finished
+                )
+            )
         else:
-            drafts = drafts.filtered(lambda m: m.exists() and m.state == "draft")
+            drafts = drafts.filtered(
+                lambda m: (
+                    m.exists()
+                    and m.state == "draft"
+                    and m.mollie_renewal_draft
+                    and m.move_type == "out_invoice"
+                    and not m.mollie_charge_finished
+                )
+            )
 
         # 2.3: Expand to ALL orders linked to these drafts so consolidated invoices release together or not at all
         all_orders = self | drafts.invoice_line_ids.mapped("sale_line_ids.order_id")
@@ -3574,8 +3616,11 @@ class SaleOrder(models.Model):
             return (False, "Failed to persist held-draft release due to DB contention.")
         return (True, None)
 
-    def _mollie_settings_are_ready(self, company):
-        """Return True when the company's Mollie provider has a safe API key, journal, and method line."""
+    def _mollie_settings_are_ready(self, company, probe_cache=None):
+        """
+        Return True when the company's Mollie provider has a safe API key, journal, method line,
+        AND a live GET https://api.mollie.com/v2/methods probe returns HTTP 200 (cached per run).
+        """
         provider = self[:1]._get_mollie_provider(company=company)
         api_key, _reason = self[:1]._mollie_get_safe_api_key(provider, for_charge=True)
         if not api_key or not provider or not provider.journal_id:
@@ -3583,7 +3628,29 @@ class SaleOrder(models.Model):
         method_lines = provider.journal_id.inbound_payment_method_line_ids.filtered(
             lambda l: l.payment_provider_id == provider
         )
-        return bool(method_lines)
+        if not method_lines:
+            return False
+
+        cache_key = (company.id if company else 0, api_key)
+        if probe_cache is not None and cache_key in probe_cache:
+            return probe_cache[cache_key]
+
+        ready = False
+        try:
+            resp = self[:1]._mollie_api_request(
+                "GET",
+                "https://api.mollie.com/v2/methods",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=15,
+            )
+            ready = bool(resp is not None and getattr(resp, "status_code", None) == 200)
+        except Exception as err:
+            _logger.warning("⚠️ Mollie settings probe GET /v2/methods failed: %s", err)
+            ready = False
+
+        if probe_cache is not None:
+            probe_cache[cache_key] = ready
+        return ready
 
     @api.model
     def _mollie_release_holds(self):
@@ -3595,6 +3662,7 @@ class SaleOrder(models.Model):
           and mollie_retry_date <= today.
         - 'no_mandate' & 'settings': check/sync first; if still unresolved, move mollie_retry_date to tomorrow
           without creating a new note, draft, or activity (ensures at most 1 check per day across batches).
+        - Orders that still have a manual (non-renewal) draft are NOT released; retry_date moves to tomorrow.
         - Orders that became exempt are released immediately without requiring a mandate/settings.
         - Releases all orders sharing a consolidated draft together (2.3).
         """
@@ -3620,14 +3688,34 @@ class SaleOrder(models.Model):
             limit=MOLLIE_RELEASE_HOLD_BATCH_LIMIT,
         )
         handled_order_ids = set()
+        settings_probe_cache = {}
 
         for order in candidates:
             if order.id in handled_order_ids:
                 continue
             try:
-                drafts = order.invoice_ids.filtered(lambda m: m.state == "draft")
+                drafts = order.invoice_ids.filtered(
+                    lambda m: (
+                        m.state == "draft"
+                        and m.mollie_renewal_draft
+                        and m.move_type == "out_invoice"
+                        and not m.mollie_charge_finished
+                    )
+                )
                 all_orders = order | drafts.invoice_line_ids.mapped("sale_line_ids.order_id")
                 handled_order_ids.update(all_orders.ids)
+
+                # Point 2: If any non-renewal draft (manual invoice / credit note) exists on these orders,
+                # Odoo would skip the order anyway. Keep the hold and move retry_date to tomorrow silently.
+                other_drafts = all_orders.invoice_ids.filtered(
+                    lambda m: m.state == "draft" and not (m.mollie_renewal_draft and m.move_type == "out_invoice")
+                )
+                if other_drafts:
+                    def _bump_manual_draft_retry():
+                        all_orders.sudo().write({"mollie_retry_date": tomorrow})
+
+                    self._mollie_save_post_charge_result(_bump_manual_draft_retry, auto_commit=auto_commit)
+                    continue
 
                 # If order(s) became exempt, release directly so super() posts without charging (2.11)
                 if all_orders._mollie_all_orders_exempt():
@@ -3644,10 +3732,11 @@ class SaleOrder(models.Model):
 
                 reason = order.mollie_hold_reason
                 if reason == "no_mandate":
-                    # 2.5: Sync mandate first; only release if usable mandate is now present
+                    # 2.5 + Fix 3: Sync mandate, COMMIT so the new mandate is not rolled back, then fresh tx
                     partner = all_orders[:1].partner_id
                     if partner.mollie_customer_id:
                         partner.action_fetch_mollie_mandate()
+                        self._mollie_commit_cursor(auto_commit)
                         self._mollie_start_fresh_transaction(auto_commit)
                         partner.invalidate_recordset(["mollie_mandate_id", "mollie_mandate_status"])
                     usable = bool(
@@ -3662,9 +3751,13 @@ class SaleOrder(models.Model):
                         self._mollie_save_post_charge_result(_bump_no_mandate_retry, auto_commit=auto_commit)
                         continue
                 elif reason == "settings":
-                    # 2.5: Check API key, journal & method line first; only release if solved
+                    # 2.5 + Fix 7: Check API key, journal, method line & live GET /v2/methods (cached per run)
                     company = (drafts[:1].company_id if drafts else False) or all_orders[:1].company_id
-                    if not all_orders._mollie_settings_are_ready(company):
+                    had_cached = (company.id if company else 0) in {k[0] for k in settings_probe_cache}
+                    ready = all_orders._mollie_settings_are_ready(company, probe_cache=settings_probe_cache)
+                    if not had_cached:
+                        self._mollie_start_fresh_transaction(auto_commit)
+                    if not ready:
                         def _bump_settings_retry():
                             all_orders.sudo().write({"mollie_retry_date": tomorrow})
 
@@ -3777,64 +3870,154 @@ class SaleOrder(models.Model):
 
         return True
 
+    @api.model
+    def action_open_mollie_no_usable_mandate(self):
+        """Open 'No Usable Mandate' list scoped to the configured Mollie company."""
+        company_ids = self._mollie_recovery_company_ids()
+        domain = [
+            ("plan_id", "!=", False),
+            ("state", "in", ("sale", "done")),
+            ("subscription_state", "=", "3_progress"),
+            ("mollie_exempt", "=", False),
+            "|",
+                ("mollie_mandate_id", "=", False),
+                ("mollie_mandate_status", "!=", "valid"),
+        ]
+        if company_ids:
+            domain.append(("company_id", "in", company_ids))
+        list_view = self.env.ref("mollie_recurring_payments.view_mollie_no_usable_mandate_list", raise_if_not_found=False)
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("No Usable Mandate"),
+            "res_model": "sale.order",
+            "view_mode": "list,form",
+            "views": [(list_view.id if list_view else False, "list"), (False, "form")],
+            "domain": domain,
+            "help": _(
+                "<p class='o_view_nocontent_smiling_face'>All running non-exempt subscriptions have a usable Mollie mandate.</p>"
+                "<p>Running subscriptions without a usable recurring mandate (and not marked as paying another way) are listed here.</p>"
+            ),
+        }
+
     # -------------------------------------------------------------------------
     # Step 4 Manager Buttons: Charge again, Check at Mollie now, No payment at Mollie
     # -------------------------------------------------------------------------
     def action_mollie_charge_again(self):
         """
-        Step 4 (2.7 & 2.8): Manually release hold and charge this subscription immediately.
-        Restricted to Accounting or Sales Managers.
+        Step 4 (2.7 & 2.8) + Fixes 2, 4, 5: Manually release hold and charge this subscription immediately.
+        Restricted to Accounting or Sales Managers; runs with sudo() after rights check.
         """
         self.ensure_one()
         if not self._mollie_user_can_change_exempt():
             raise AccessError(_("Only Accounting or Sales Managers can run 'Charge again'."))
 
-        if not self._is_mollie_new_renewal_flow_enabled():
+        actor_name = self.env.user.name or self.env.user.login or "Manager"
+        self_sudo = self.sudo()
+        auto_commit = not bool(config['test_enable'] or config['test_file'])
+
+        if not self_sudo._is_mollie_new_renewal_flow_enabled():
             raise UserError(_("Cannot charge again: 'New renewal flow' is currently OFF."))
 
-        if "subscription_state" in self._fields and self.subscription_state != "3_progress":
+        if "subscription_state" in self_sudo._fields and self_sudo.subscription_state != "3_progress":
             raise UserError(_("Cannot charge again: subscription is not in progress (3_progress)."))
 
         today = fields.Date.today()
-        if "next_invoice_date" in self._fields and self.next_invoice_date and self.next_invoice_date > today:
-            raise UserError(_("Cannot charge again: next invoice date (%s) is in the future.", self.next_invoice_date))
+        if "next_invoice_date" in self_sudo._fields and self_sudo.next_invoice_date and self_sudo.next_invoice_date > today:
+            raise UserError(_("Cannot charge again: next invoice date (%s) is in the future.", self_sudo.next_invoice_date))
 
-        drafts = self.invoice_ids.filtered(lambda m: m.state == "draft")
+        drafts = self_sudo.invoice_ids.filtered(
+            lambda m: (
+                m.state == "draft"
+                and m.mollie_renewal_draft
+                and m.move_type == "out_invoice"
+                and not m.mollie_charge_finished
+            )
+        )
         if any(d.mollie_charge_state in ("started", "accepted", "unknown") for d in drafts):
             raise UserError(_("Cannot charge again: a Mollie charge is already started, accepted, or unknown for this subscription."))
 
-        all_orders = self | drafts.invoice_line_ids.mapped("sale_line_ids.order_id")
+        all_orders = self_sudo | drafts.invoice_line_ids.mapped("sale_line_ids.order_id")
+
+        # Fix 2: Block if any manual (non-renewal) draft exists on these orders
+        other_drafts = all_orders.invoice_ids.filtered(
+            lambda m: m.state == "draft" and not (m.mollie_renewal_draft and m.move_type == "out_invoice")
+        )
+        if other_drafts:
+            raise UserError(_("There is another draft invoice on this order. Post or delete it first"))
+
         ok, err_msg = all_orders._mollie_safe_delete_held_drafts(
             drafts=drafts,
-            reason_label="manual Charge again",
+            reason_label=f"Charge again by {actor_name}",
             clear_hold=True,
             reset_refused_count=True,
             clear_payment_exception=True,
             close_activities=True,
+            auto_commit=auto_commit,
         )
         if not ok:
             if err_msg == "LOCKED":
                 raise UserError(_("This subscription is currently locked by another process. Please wait and try again."))
             raise UserError(err_msg or _("Could not release held draft for Charge again."))
 
-        # 2.7: Pass Monta context (keep recurring_automatic as Odoo's _create_recurring_invoice sets it)
-        all_orders.with_context(
-            monta_renewal_run=True,
-            monta_renewal_run_started_utc=fields.Datetime.now(),
-        )._create_recurring_invoice()
+        existing_inv_ids = set(all_orders.invoice_ids.ids)
 
-        self.invalidate_recordset(["mollie_hold_reason", "mollie_hold_note", "last_payment_id"])
-        if self.mollie_hold_reason:
+        # 2.7 + Fix 4: Pass Monta context under sudo(); if anything fails after release,
+        # place on HOLD blocked so the order is never left without a hold.
+        try:
+            all_orders.with_context(
+                monta_renewal_run=True,
+                monta_renewal_run_started_utc=fields.Datetime.now(),
+            )._create_recurring_invoice()
+        except Exception as charge_err:
+            _logger.exception("⚠️ Charge again by %s failed after release for %s: %s", actor_name, self_sudo.name, charge_err)
+            if auto_commit:
+                self.env.cr.rollback()
+                self.env.invalidate_all()
+            err_note = f"Charge again by {actor_name} failed: {charge_err}"
+
+            def _hold_after_charge_again_error():
+                latest_draft = all_orders.invoice_ids.filtered(lambda m: m.state == "draft").sorted("id", reverse=True)[:1]
+                all_orders._mollie_put_on_hold(latest_draft or None, "blocked", err_note, retry_date=False)
+
+            self._mollie_save_post_charge_result(_hold_after_charge_again_error, auto_commit=auto_commit)
+            return {
+                "type": "ir.actions.client",
+                "tag": "display_notification",
+                "params": {
+                    "title": _("Mollie Charge Again"),
+                    "message": _("Charge again failed and placed %(order)s on HOLD (blocked): %(err)s", order=self_sudo.name, err=str(charge_err)),
+                    "type": "warning",
+                    "sticky": False,
+                },
+            }
+
+        all_orders.invalidate_recordset(["mollie_hold_reason", "mollie_hold_note", "last_payment_id", "invoice_ids"])
+        new_posted = all_orders.invoice_ids.filtered(
+            lambda m: m.id not in existing_inv_ids and m.state == "posted"
+        )
+        # Fix 5: Success ONLY when a new posted invoice has mollie_charge_state == 'accepted'
+        # or is a posted invoice of an exempt order.
+        succeeded = bool(
+            new_posted.filtered(lambda m: m.mollie_charge_state == "accepted")
+            or (all_orders._mollie_all_orders_exempt() and new_posted)
+        )
+        if succeeded:
+            msg = _("Subscription %(order)s was charged and invoiced.", order=self_sudo.name)
+            notif_type = "success"
+        elif self_sudo.mollie_hold_reason:
             msg = _(
                 "Charge again placed %(order)s on hold (%(reason)s): %(note)s",
-                order=self.name,
-                reason=self.mollie_hold_reason,
-                note=self.mollie_hold_note or "",
+                order=self_sudo.name,
+                reason=self_sudo.mollie_hold_reason,
+                note=self_sudo.mollie_hold_note or "",
             )
             notif_type = "warning"
         else:
-            msg = _("Subscription %(order)s was charged and invoiced.", order=self.name)
-            notif_type = "success"
+            msg = _(
+                "Charge again did not create a posted renewal invoice for %(order)s. Check the order and its invoices.",
+                order=self_sudo.name,
+            )
+            notif_type = "warning"
 
         return {
             "type": "ir.actions.client",
@@ -3849,21 +4032,28 @@ class SaleOrder(models.Model):
 
     def action_mollie_check_now(self):
         """
-        Step 4 (2.9): Accounting-Manager-only button to run recovery immediately for this order's
-        open/unknown draft without the 10-minute or 1-hour waiting periods.
+        Step 4 (2.9) + Fixes 2, 4: Accounting-Manager-only button to run recovery immediately for this order's
+        open/unknown renewal draft without the 10-minute or 1-hour waiting periods.
         """
         self.ensure_one()
         if not self._mollie_user_is_account_manager():
             raise AccessError(_("Only Accounting Managers can run 'Check at Mollie now'."))
 
+        self_sudo = self.sudo()
         auto_commit = not bool(config['test_enable'] or config['test_file'])
-        invoice = self.invoice_ids.filtered(
-            lambda m: m.state == "draft" and m.mollie_charge_state in ("started", "accepted", "unknown")
+        invoice = self_sudo.invoice_ids.filtered(
+            lambda m: (
+                m.state == "draft"
+                and m.mollie_renewal_draft
+                and m.move_type == "out_invoice"
+                and not m.mollie_charge_finished
+                and m.mollie_charge_state in ("started", "accepted", "unknown")
+            )
         ).sorted("id", reverse=True)[:1]
         if not invoice:
             raise UserError(_("No draft invoice with an open Mollie charge (started/accepted/unknown) was found."))
 
-        orders = self | invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
+        orders = self_sudo | invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
         company = invoice.company_id or orders[:1].company_id
         provider = orders[:1]._get_mollie_provider(company=company)
         api_key, block_reason = orders[:1]._mollie_get_safe_api_key(provider, for_charge=False)
@@ -3878,10 +4068,10 @@ class SaleOrder(models.Model):
             charge_ref=invoice.mollie_charge_ref or None,
             started_at=started_at,
         )
-        self._mollie_start_fresh_transaction(auto_commit)
+        self_sudo._mollie_start_fresh_transaction(auto_commit)
 
         if outcome == "found":
-            self._mollie_recover_apply_found_payment(
+            self_sudo._mollie_recover_apply_found_payment(
                 orders=orders,
                 invoice=invoice,
                 payment_data=result,
@@ -3897,15 +4087,15 @@ class SaleOrder(models.Model):
                 msg = _(
                     "Mollie payment found; invoice stays draft (charge_state=%(state)s, hold=%(hold)s).",
                     state=invoice.mollie_charge_state or "none",
-                    hold=self.mollie_hold_reason or "none",
+                    hold=self_sudo.mollie_hold_reason or "none",
                 )
                 notif_type = "warning"
         elif outcome == "not_found":
-            self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+            self_sudo._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
             msg = _("No matching payment was found at Mollie. Use 'No payment at Mollie' if you want to clear it for re-charging.")
             notif_type = "warning"
         else:
-            self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+            self_sudo._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
             msg = _("Mollie lookup failed: %s", result)
             notif_type = "danger"
 
@@ -3922,7 +4112,7 @@ class SaleOrder(models.Model):
 
     def action_mollie_confirm_no_payment(self):
         """
-        Step 4 (2.9): Accounting-Manager-only button for HOLD unknown.
+        Step 4 (2.9) + Fixes 2, 4: Accounting-Manager-only button for HOLD unknown.
         1. Looks up at Mollie first.
         2. Payment found & matching -> finishes it (never releases).
         3. Payment found & mismatched (amount/currency/invoice_id) -> raises UserError.
@@ -3934,14 +4124,22 @@ class SaleOrder(models.Model):
         if not self._mollie_user_is_account_manager():
             raise AccessError(_("Only Accounting Managers can run 'No payment at Mollie'."))
 
+        actor_name = self.env.user.name or self.env.user.login or "Manager"
+        self_sudo = self.sudo()
         auto_commit = not bool(config['test_enable'] or config['test_file'])
-        invoice = self.invoice_ids.filtered(
-            lambda m: m.state == "draft" and m.mollie_charge_state in ("started", "unknown")
+        invoice = self_sudo.invoice_ids.filtered(
+            lambda m: (
+                m.state == "draft"
+                and m.mollie_renewal_draft
+                and m.move_type == "out_invoice"
+                and not m.mollie_charge_finished
+                and m.mollie_charge_state in ("started", "unknown")
+            )
         ).sorted("id", reverse=True)[:1]
         if not invoice:
             raise UserError(_("No draft invoice in 'started' or 'unknown' state was found for this subscription."))
 
-        orders = self | invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
+        orders = self_sudo | invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
         company = invoice.company_id or orders[:1].company_id
         provider = orders[:1]._get_mollie_provider(company=company)
         api_key, block_reason = orders[:1]._mollie_get_safe_api_key(provider, for_charge=False)
@@ -3957,17 +4155,17 @@ class SaleOrder(models.Model):
             charge_ref=charge_ref or None,
             started_at=started_at,
         )
-        self._mollie_start_fresh_transaction(auto_commit)
+        self_sudo._mollie_start_fresh_transaction(auto_commit)
 
         if outcome == "failed":
             raise UserError(_("Mollie lookup failed (%s). Cannot confirm absence of payment.", result))
 
         if outcome == "found":
-            is_valid, _parsed, mismatch_reason = self._mollie_parse_and_verify_recovered_payment(invoice, result)
+            is_valid, _parsed, mismatch_reason = self_sudo._mollie_parse_and_verify_recovered_payment(invoice, result)
             if not is_valid:
                 raise UserError(_("A payment was found at Mollie, but it does not match this invoice: %s", mismatch_reason))
             # Found & matching -> finish it, do NOT release!
-            self._mollie_recover_apply_found_payment(
+            self_sudo._mollie_recover_apply_found_payment(
                 orders=orders,
                 invoice=invoice,
                 payment_data=result,
@@ -4008,11 +4206,11 @@ class SaleOrder(models.Model):
             orders._mollie_put_on_hold(
                 invoice,
                 "blocked",
-                f"Confirmed no payment at Mollie for {charge_ref or self._mollie_format_move_label(invoice)}; ready for manual Charge again.",
+                f"Confirmed no payment at Mollie by {actor_name} for {charge_ref or self_sudo._mollie_format_move_label(invoice)}; ready for manual Charge again.",
                 retry_date=False,
             )
 
-        self._mollie_save_post_charge_result(_clear_and_block, auto_commit=auto_commit, charge_ref=charge_ref)
+        self_sudo._mollie_save_post_charge_result(_clear_and_block, auto_commit=auto_commit, charge_ref=charge_ref)
         return {
             "type": "ir.actions.client",
             "tag": "display_notification",
@@ -5072,10 +5270,12 @@ class SaleOrder(models.Model):
                 order_vals["mollie_partial_chargeback"] = False
             self.sudo().write(order_vals)
 
-            if self._is_mollie_auto_pause_enabled():
-                if "subscription_state" in self._fields and self.subscription_state != "4_paused":
-                    self.sudo().write({"subscription_state": "4_paused"})
-                    auto_paused = True
+        # Fix 10: Auto-pause also applies to failures/chargebacks of older payments (not deleted drafts,
+        # which are already filtered out in _mollie_sync_payment_data), while leaving payment fields untouched.
+        if self._is_mollie_auto_pause_enabled():
+            if "subscription_state" in self._fields and self.subscription_state != "4_paused":
+                self.sudo().write({"subscription_state": "4_paused"})
+                auto_paused = True
 
         # Step 5: Chatter logging + Finance mail.activity for legacy payments.
         # Avoid re-posting duplicate chatter notes when a webhook is replayed after the same
@@ -5189,7 +5389,11 @@ class SaleOrder(models.Model):
             except (ValueError, TypeError):
                 pass
         protected_draft = matched_moves.filtered(
-            lambda m: m.state == "draft" and m.mollie_charge_state in ("started", "accepted", "unknown")
+            lambda m: (
+                not m.mollie_charge_finished
+                and m.state == "draft"
+                and m.mollie_charge_state in ("started", "accepted", "unknown")
+            )
         )[:1]
         if protected_draft:
             _logger.info(

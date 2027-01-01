@@ -38,6 +38,7 @@ Key Features:
         'data/payment_method_data.xml',
         'data/cron_data.xml',
     ],
+    'post_init_hook': 'post_init_hook',
     'installable': True,
     'application': True,
     'license': 'LGPL-3',
