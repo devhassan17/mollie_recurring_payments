@@ -730,7 +730,7 @@ class TestMollieStep3(TransactionCase):
             mollie_charge_started_at=fields.Datetime.now() - datetime.timedelta(hours=2),
             mollie_payment_id='tr_step3_p4_recent',
         )
-        inv_recent.action_post()
+        inv_recent.with_context(mollie_internal_draft_op=True).action_post()
         tx_recent = self.order._mollie_find_or_create_transaction(
             'tr_step3_p4_recent', 40.0, invoice=inv_recent, mollie_method_code='directdebit',
         )
@@ -749,7 +749,7 @@ class TestMollieStep3(TransactionCase):
             mollie_charge_started_at=fields.Datetime.now() - datetime.timedelta(days=5),
             mollie_payment_id='tr_step3_p4_old',
         )
-        inv_old.action_post()
+        inv_old.with_context(mollie_internal_draft_op=True).action_post()
         tx_old = order_old._mollie_find_or_create_transaction(
             'tr_step3_p4_old', 40.0, invoice=inv_old, mollie_method_code='directdebit',
         )
@@ -1154,7 +1154,7 @@ class TestMollieStep3(TransactionCase):
             mollie_charge_attempt=1,
             mollie_charge_ref='p5-paid-1',
         )
-        inv_paid.action_post()
+        inv_paid.with_context(mollie_internal_draft_op=True).action_post()
         self.order.sudo().write({
             'last_payment_id': 'tr_step3_p5_paid_001',
             'mollie_last_payment_status': 'paid',
@@ -1172,7 +1172,7 @@ class TestMollieStep3(TransactionCase):
             mollie_charge_attempt=1,
             mollie_charge_ref='p5-sepa-1',
         )
-        inv_sepa.action_post()
+        inv_sepa.with_context(mollie_internal_draft_op=True).action_post()
         order_sepa.sudo().write({
             'last_payment_id': 'tr_step3_p5_sepa_pending',
             'mollie_last_payment_status': 'pending',
@@ -1301,7 +1301,7 @@ class TestMollieStep3(TransactionCase):
                 mollie_charge_started_at=fields.Datetime.now() - datetime.timedelta(hours=1),
                 mollie_payment_id='tr_step3_b5_p4_005',
             )
-            inv5_p4.action_post()
+            inv5_p4.with_context(mollie_internal_draft_op=True).action_post()
             tx5_p4 = order5_p4._mollie_find_or_create_transaction(
                 'tr_step3_b5_p4_005', 40.0, invoice=inv5_p4, mollie_method_code='directdebit',
             )
@@ -1405,7 +1405,7 @@ class TestMollieStep3(TransactionCase):
             mollie_charge_attempt=1,
             mollie_charge_ref='sendp6-1',
         )
-        inv_p6.action_post()
+        inv_p6.with_context(mollie_internal_draft_op=True).action_post()
         tx_p6 = order_p6._mollie_find_or_create_transaction(
             'tr_step3_send_p6', 40.0, invoice=inv_p6, mollie_method_code='directdebit',
         )

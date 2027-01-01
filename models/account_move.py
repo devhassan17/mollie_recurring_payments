@@ -1,5 +1,17 @@
 # -*- coding: utf-8 -*-
-from odoo import models, fields, api
+from odoo import _, api, fields, models
+from odoo.exceptions import UserError
+
+MOLLIE_OPEN_CHARGE_STATES = ("started", "accepted", "unknown")
+MOLLIE_PROTECTED_MOVE_FIELDS = frozenset({
+    "invoice_line_ids",
+    "line_ids",
+    "partner_id",
+    "currency_id",
+    "amount_total",
+    "amount_untaxed",
+    "amount_tax",
+})
 
 
 class AccountMove(models.Model):
@@ -31,6 +43,13 @@ class AccountMove(models.Model):
         copy=False,
         readonly=True,
         help="Timestamp when the latest Mollie charge attempt started.",
+    )
+    mollie_renewal_date = fields.Date(
+        string="Mollie Renewal Date",
+        index=True,
+        copy=False,
+        readonly=True,
+        help="The subscription next_invoice_date being renewed by this Mollie charge.",
     )
     mollie_charge_customer_id = fields.Char(
         string="Mollie Charged Customer ID",
@@ -85,7 +104,7 @@ class AccountMove(models.Model):
         string="Mollie Last Payment Status",
         compute="_compute_mollie_from_so",
         store=True,
-        index=True
+        index=True,
     )
 
     @api.depends('invoice_line_ids.sale_line_ids.order_id.mollie_last_payment_status')
@@ -96,3 +115,164 @@ class AccountMove(models.Model):
             if sale_orders:
                 so = sale_orders[:1]
                 move.mollie_last_payment_status = so.mollie_last_payment_status
+
+    # -------------------------------------------------------------------------
+    # Step 4 (2.10): Guard manual changes on drafts with open Mollie charges &
+    # clear holds when a person manually posts, cancels, or deletes a held draft
+    # -------------------------------------------------------------------------
+    def _mollie_check_open_charge_guard(self):
+        if self.env.context.get("mollie_internal_draft_op"):
+            return
+        for move in self:
+            if move.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES:
+                raise UserError(_("A Mollie charge is open for this invoice."))
+
+    def _mollie_get_held_orders_for_manual_action(self):
+        """Return sale.order records currently on Mollie hold linked to draft moves in self."""
+        held_orders = self.env["sale.order"]
+        for move in self:
+            if move.state == "draft" and move.mollie_charge_state in (False, "refused"):
+                linked = move.invoice_line_ids.mapped("sale_line_ids.order_id").filtered("mollie_hold_reason")
+                held_orders |= linked
+        return held_orders
+
+    def _mollie_clear_holds_after_manual_action(self, orders, note_text):
+        if not orders:
+            return
+        orders._mollie_clear_hold_fields(reset_refused_count=True, clear_payment_exception=True)
+        orders._mollie_close_open_activities(invoice=self if self.exists() else None)
+        for order in orders:
+            try:
+                with self.env.cr.savepoint():
+                    order.sudo().message_post(body=note_text, subtype_xmlid="mail.mt_note")
+            except Exception:
+                pass
+
+    def write(self, vals):
+        if (
+            not self.env.context.get("mollie_internal_draft_op")
+            and (MOLLIE_PROTECTED_MOVE_FIELDS & set(vals.keys()))
+        ):
+            for move in self:
+                if move.state == "draft" and move.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES:
+                    raise UserError(_("A Mollie charge is open for this invoice."))
+        return super().write(vals)
+
+    def action_post(self):
+        if not self.env.context.get("mollie_internal_draft_op"):
+            draft_open = self.filtered(
+                lambda m: m.state == "draft" and m.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES
+            )
+            if draft_open:
+                raise UserError(_("A Mollie charge is open for this invoice."))
+            held_orders = self._mollie_get_held_orders_for_manual_action()
+        else:
+            held_orders = self.env["sale.order"]
+
+        res = super().action_post()
+
+        if held_orders:
+            self._mollie_clear_holds_after_manual_action(
+                held_orders,
+                "Posted by hand, no Mollie charge was made",
+            )
+        return res
+
+    def button_cancel(self):
+        if not self.env.context.get("mollie_internal_draft_op"):
+            draft_open = self.filtered(
+                lambda m: m.state == "draft" and m.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES
+            )
+            if draft_open:
+                raise UserError(_("A Mollie charge is open for this invoice."))
+            held_orders = self._mollie_get_held_orders_for_manual_action()
+        else:
+            held_orders = self.env["sale.order"]
+
+        res = super().button_cancel()
+
+        if held_orders:
+            self._mollie_clear_holds_after_manual_action(
+                held_orders,
+                "The next renewal run makes a new invoice and charges the customer. "
+                "Pause or close the subscription if that is not wanted",
+            )
+        return res
+
+    def button_draft(self):
+        if not self.env.context.get("mollie_internal_draft_op"):
+            for move in self:
+                if move.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES:
+                    raise UserError(_("A Mollie charge is open for this invoice."))
+        return super().button_draft()
+
+    def unlink(self):
+        if not self.env.context.get("mollie_internal_draft_op"):
+            draft_open = self.filtered(
+                lambda m: m.state == "draft" and m.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES
+            )
+            if draft_open:
+                raise UserError(_("A Mollie charge is open for this invoice."))
+            held_orders = self._mollie_get_held_orders_for_manual_action()
+        else:
+            held_orders = self.env["sale.order"]
+
+        res = super().unlink()
+
+        if held_orders:
+            held_orders._mollie_clear_hold_fields(reset_refused_count=True, clear_payment_exception=True)
+            held_orders._mollie_close_open_activities()
+            for order in held_orders:
+                try:
+                    with self.env.cr.savepoint():
+                        order.sudo().message_post(
+                            body=(
+                                "The next renewal run makes a new invoice and charges the customer. "
+                                "Pause or close the subscription if that is not wanted"
+                            ),
+                            subtype_xmlid="mail.mt_note",
+                        )
+                except Exception:
+                    pass
+        return res
+
+
+MOLLIE_PROTECTED_LINE_FIELDS = frozenset({
+    "quantity",
+    "price_unit",
+    "discount",
+    "product_id",
+    "tax_ids",
+    "currency_id",
+    "partner_id",
+})
+
+
+class AccountMoveLine(models.Model):
+    _inherit = "account.move.line"
+
+    def write(self, vals):
+        if (
+            not self.env.context.get("mollie_internal_draft_op")
+            and (MOLLIE_PROTECTED_LINE_FIELDS & set(vals.keys()))
+        ):
+            for line in self:
+                if (
+                    line.move_id
+                    and line.move_id.state == "draft"
+                    and line.move_id.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES
+                ):
+                    raise UserError(_("A Mollie charge is open for this invoice."))
+        return super().write(vals)
+
+    def unlink(self):
+        if not self.env.context.get("mollie_internal_draft_op"):
+            for line in self:
+                if (
+                    line.move_id
+                    and line.move_id.state == "draft"
+                    and line.move_id.mollie_charge_state in MOLLIE_OPEN_CHARGE_STATES
+                ):
+                    raise UserError(_("A Mollie charge is open for this invoice."))
+        return super().unlink()
+

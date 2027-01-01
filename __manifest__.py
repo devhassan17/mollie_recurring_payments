@@ -27,6 +27,7 @@ Key Features:
         'security/ir.model.access.csv',
 
         'views/mollie_dashboard_views.xml',
+        'views/mollie_hold_views.xml',             # must load before mollie_menu.xml (menu refs the actions)
         'views/mollie_config_settings_views.xml',  # must load before mollie_menu.xml (menu refs the action)
         'views/mollie_backlog_report_views.xml',   # must load before mollie_menu.xml (menu refs the action)
         'views/mollie_menu.xml',

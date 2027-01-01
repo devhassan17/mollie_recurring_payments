@@ -128,7 +128,16 @@ class MollieRecurringController(http.Controller):
             _logger.warning("No order found for Mollie payment ID %s", payment_id)
             return "ok"
 
-        if not order.last_payment_id:
+        # Step 4 (2.4): Do not overwrite order.last_payment_id if metadata.invoice_id points to a deleted invoice
+        meta_inv_id = metadata.get("invoice_id") if isinstance(metadata, dict) else None
+        is_deleted_invoice = False
+        if meta_inv_id not in (None, "", False):
+            try:
+                is_deleted_invoice = not request.env['account.move'].sudo().browse(int(meta_inv_id)).exists()
+            except (ValueError, TypeError):
+                is_deleted_invoice = False
+
+        if not order.last_payment_id and not is_deleted_invoice:
             order.sudo().write({"last_payment_id": payment_id})
 
         # Apply the already-fetched Mollie payload as OdooBot (SUPERUSER_ID) scoped to

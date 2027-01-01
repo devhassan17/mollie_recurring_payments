@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         Mollie ▶ Renewals on Hold (Step 4)
+         ═══════════════════════════════════════════════════════════════════ -->
+
+    <record id="view_mollie_renewals_on_hold_list" model="ir.ui.view">
+        <field name="name">mollie.renewals.on.hold.list</field>
+        <field name="model">sale.order</field>
+        <field name="arch" type="xml">
+            <list string="Renewals on Hold"
+                  default_order="mollie_hold_since asc"
+                  decoration-danger="mollie_hold_reason in ('amount', 'credit', 'blocked', 'unknown') or (mollie_hold_reason == 'refused' and not mollie_retry_date)"
+                  decoration-warning="mollie_hold_reason in ('no_mandate', 'settings') or (mollie_hold_reason == 'refused' and mollie_retry_date)">
+                <field name="name" string="Order"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="mollie_held_invoice_id" string="Invoice"/>
+                <field name="mollie_held_invoice_amount" string="Invoice Amount"/>
+                <field name="mollie_held_charge_state" string="Charge State"/>
+                <field name="mollie_held_payment_id" string="Mollie Payment ID"/>
+                <field name="subscription_state" string="Subscription State"/>
+                <field name="mollie_hold_reason" string="Reason"/>
+                <field name="mollie_hold_since" string="Since"/>
+                <field name="mollie_retry_date" string="Retry Date"/>
+                <field name="mollie_refused_count" string="Refusals" optional="show"/>
+                <field name="currency_id" column_invisible="True"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_mollie_renewals_on_hold_search" model="ir.ui.view">
+        <field name="name">mollie.renewals.on.hold.search</field>
+        <field name="model">sale.order</field>
+        <field name="arch" type="xml">
+            <search string="Search Renewals on Hold">
+                <field name="name"/>
+                <field name="partner_id"/>
+                <field name="mollie_hold_reason"/>
+                <field name="last_payment_id"/>
+                <filter name="filter_needs_person"
+                        string="Needs a person"
+                        domain="['|', ('mollie_hold_reason', 'in', ('amount', 'credit', 'blocked', 'unknown')), '&amp;', ('mollie_hold_reason', '=', 'refused'), ('mollie_retry_date', '=', False)]"/>
+                <separator/>
+                <filter name="filter_reason_amount" string="Amount" domain="[('mollie_hold_reason', '=', 'amount')]"/>
+                <filter name="filter_reason_credit" string="Credit" domain="[('mollie_hold_reason', '=', 'credit')]"/>
+                <filter name="filter_reason_no_mandate" string="No Mandate" domain="[('mollie_hold_reason', '=', 'no_mandate')]"/>
+                <filter name="filter_reason_refused" string="Refused" domain="[('mollie_hold_reason', '=', 'refused')]"/>
+                <filter name="filter_reason_unknown" string="Unknown" domain="[('mollie_hold_reason', '=', 'unknown')]"/>
+                <filter name="filter_reason_settings" string="Settings" domain="[('mollie_hold_reason', '=', 'settings')]"/>
+                <filter name="filter_reason_blocked" string="Blocked" domain="[('mollie_hold_reason', '=', 'blocked')]"/>
+                <group expand="0" string="Group By">
+                    <filter name="group_by_reason" string="Hold Reason" context="{'group_by': 'mollie_hold_reason'}"/>
+                    <filter name="group_by_retry_date" string="Retry Date" context="{'group_by': 'mollie_retry_date'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_mollie_renewals_on_hold" model="ir.actions.act_window">
+        <field name="name">Renewals on Hold</field>
+        <field name="res_model">sale.order</field>
+        <field name="view_mode">list,form</field>
+        <field name="view_id" ref="view_mollie_renewals_on_hold_list"/>
+        <field name="search_view_id" ref="view_mollie_renewals_on_hold_search"/>
+        <field name="domain">[('mollie_hold_reason', '!=', False)]</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                No subscription renewals are currently on hold.
+            </p>
+            <p>
+                Subscriptions whose draft renewal invoice could not be charged automatically appear here with the hold reason and next retry date.
+            </p>
+        </field>
+    </record>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         Mollie ▶ No Usable Mandate (Step 4)
+         ═══════════════════════════════════════════════════════════════════ -->
+
+    <record id="view_mollie_no_usable_mandate_list" model="ir.ui.view">
+        <field name="name">mollie.no.usable.mandate.list</field>
+        <field name="model">sale.order</field>
+        <field name="arch" type="xml">
+            <list string="No Usable Mandate" default_order="next_invoice_date asc">
+                <field name="name" string="Subscription"/>
+                <field name="partner_id" string="Customer"/>
+                <field name="partner_email" string="Email"/>
+                <field name="amount_total"/>
+                <field name="next_invoice_date" string="Next Renewal"/>
+                <field name="mollie_customer_id" string="Mollie Customer"/>
+                <field name="mollie_mandate_id" string="Mandate ID"/>
+                <field name="mollie_mandate_status" string="Mandate Status"/>
+                <field name="mollie_exempt" string="Exempt"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_mollie_no_usable_mandate" model="ir.actions.act_window">
+        <field name="name">No Usable Mandate</field>
+        <field name="res_model">sale.order</field>
+        <field name="view_mode">list,form</field>
+        <field name="view_id" ref="view_mollie_no_usable_mandate_list"/>
+        <field name="domain">[('plan_id', '!=', False), ('state', 'in', ('sale', 'done')), ('subscription_state', '=', '3_progress'), ('mollie_exempt', '=', False), '|', ('mollie_mandate_id', '=', False), ('mollie_mandate_status', '!=', 'valid')]</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                All running non-exempt subscriptions have a usable Mollie mandate.
+            </p>
+            <p>
+                Running subscriptions without a usable recurring mandate (and not marked as paying another way) are listed here.
+            </p>
+        </field>
+    </record>
+
+</odoo>
+

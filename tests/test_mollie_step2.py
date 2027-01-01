@@ -291,6 +291,8 @@ class TestMollieStep2(TransactionCase):
             return True
 
         with patch.object(type(self.order), '_mollie_recover_renewals', return_value=True) as mock_recover, \
+             patch.object(type(self.order), '_mollie_release_holds', return_value=True) as mock_release, \
+             patch.object(type(self.order), '_mollie_update_daily_summary_activity', return_value=True), \
              patch.object(type(self.order), '_mollie_api_request') as mock_api, \
              patch.object(parent_cls, '_cron_recurring_create_invoice', _fake_super_cron, create=True):
             res = self.env['sale.order']._cron_recurring_create_invoice()
@@ -298,6 +300,7 @@ class TestMollieStep2(TransactionCase):
         self.assertTrue(res)
         self.assertEqual(super_called['count'], 1)
         mock_recover.assert_called_once()
+        mock_release.assert_called_once()
         mock_api.assert_not_called()
 
     # -------------------------------------------------------------------------

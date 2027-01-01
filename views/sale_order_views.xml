@@ -29,6 +29,31 @@
                                     string="Refresh Mollie Status"
                                     class="oe_highlight"/>
                         </group>
+                        <group string="Renewal Hold" invisible="not mollie_hold_reason">
+                            <field name="mollie_can_manage_unknown" invisible="1"/>
+                            <field name="mollie_hold_reason" readonly="1"/>
+                            <field name="mollie_hold_since" readonly="1"/>
+                            <field name="mollie_retry_date" readonly="1"/>
+                            <field name="mollie_refused_count" readonly="1"/>
+                            <field name="mollie_hold_note" readonly="1"/>
+                            <button name="action_mollie_charge_again"
+                                    type="object"
+                                    string="Charge again"
+                                    class="btn-primary"
+                                    confirm="Release this hold, remove the held draft invoice, and charge this subscription now?"
+                                    invisible="not mollie_can_edit_exempt"/>
+                            <button name="action_mollie_check_now"
+                                    type="object"
+                                    string="Check at Mollie now"
+                                    class="btn-secondary"
+                                    invisible="mollie_hold_reason != 'unknown' or not mollie_can_manage_unknown"/>
+                            <button name="action_mollie_confirm_no_payment"
+                                    type="object"
+                                    string="No payment at Mollie"
+                                    class="btn-warning"
+                                    confirm="Verify with Mollie that no payment was created for this draft and clear its charge state so it can be charged again?"
+                                    invisible="mollie_hold_reason != 'unknown' or not mollie_can_manage_unknown"/>
+                        </group>
                     </group>
                 </page>
             </xpath>
