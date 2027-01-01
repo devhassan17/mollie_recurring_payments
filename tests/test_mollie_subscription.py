@@ -682,46 +682,62 @@ class TestMollieSubscription(TransactionCase):
         ICP.set_param('database.is_neutralized', 'False')
         ICP.set_param('mollie_recurring_payments.require_test_key', 'False')
 
+        # Use dedicated fresh providers so we never transition the existing staging provider
+        # to 'disabled' (which triggers payment.provider token deactivation & cr.commit in tests).
+        disabled_provider = self.env['payment.provider'].create({
+            'name': 'Mollie Disabled Guard Test',
+            'code': 'mollie',
+            'state': 'disabled',
+            'company_id': self.company.id,
+            'mollie_api_key': 'test_abc123',
+        })
+        guard_provider = self.env['payment.provider'].create({
+            'name': 'Mollie Active Guard Test',
+            'code': 'mollie',
+            'state': 'test',
+            'company_id': self.company.id,
+            'mollie_api_key': 'test_init123',
+        })
+
         # 1. Disabled provider -> always blocked for charges even with test_ key
-        self.mollie_provider.write({'state': 'disabled', 'mollie_api_key': 'test_abc123'})
-        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        key, reason = self.sale_order._mollie_get_safe_api_key(disabled_provider, for_charge=True)
         self.assertIsNone(key)
         self.assertIn('disabled', (reason or '').lower())
 
         # 2. Test mode + live_ key -> BLOCKED
-        self.mollie_provider.write({'state': 'test', 'mollie_api_key': 'live_secret123'})
-        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        guard_provider.write({'state': 'test', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(guard_provider, for_charge=True)
         self.assertIsNone(key)
         self.assertIn("test_", reason or '')
 
         # 3. Test mode + test_ key -> ALLOWED
-        self.mollie_provider.write({'state': 'test', 'mollie_api_key': 'test_secret123'})
-        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        guard_provider.write({'state': 'test', 'mollie_api_key': 'test_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(guard_provider, for_charge=True)
         self.assertEqual(key, 'test_secret123')
         self.assertIsNone(reason)
 
         # 4. Enabled provider + database.is_neutralized=True + live_ key -> BLOCKED
         ICP.set_param('database.is_neutralized', 'True')
-        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
-        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        guard_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(guard_provider, for_charge=True)
         self.assertIsNone(key)
 
         # 5. Enabled provider + database.is_neutralized=True + test_ key -> ALLOWED
-        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'test_secret123'})
-        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        guard_provider.write({'state': 'enabled', 'mollie_api_key': 'test_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(guard_provider, for_charge=True)
         self.assertEqual(key, 'test_secret123')
 
         # 6. Enabled provider + require_test_key=True + live_ key -> BLOCKED
         ICP.set_param('database.is_neutralized', 'False')
         ICP.set_param('mollie_recurring_payments.require_test_key', 'True')
-        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
-        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        guard_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(guard_provider, for_charge=True)
         self.assertIsNone(key)
 
         # 7. Production (enabled, not neutralized, require_test_key=False) + live_ key -> ALLOWED
         ICP.set_param('mollie_recurring_payments.require_test_key', 'False')
-        self.mollie_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
-        key, reason = self.sale_order._mollie_get_safe_api_key(self.mollie_provider, for_charge=True)
+        guard_provider.write({'state': 'enabled', 'mollie_api_key': 'live_secret123'})
+        key, reason = self.sale_order._mollie_get_safe_api_key(guard_provider, for_charge=True)
         self.assertEqual(key, 'live_secret123')
         self.assertIsNone(reason)
 

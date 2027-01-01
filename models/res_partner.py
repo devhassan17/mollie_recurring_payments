@@ -199,43 +199,66 @@ class ResPartner(models.Model):
             "mollie_mandate_synced_at": now,
         }
 
-    def _mollie_notify_no_recurring_scope(self):
+    def _mollie_notify_no_recurring_scope(self, orders=None):
         """
-        Schedule one Finance activity on each running subscription (subscription_state = '3_progress')
-        for this partner in the Mollie company when their mandate loses recurring scope.
+        Schedule one Finance activity on each running, non-exempt subscription
+        (subscription_state = '3_progress', mollie_exempt = False) for this partner
+        in the Mollie company when their mandate has status 'no_recurring_scope'.
         Never sends customer email and never raises out of mandate sync.
         """
         self.ensure_one()
         try:
             with self.env.cr.savepoint():
                 SaleOrder = self.env["sale.order"].sudo()
-                so_domain = [
-                    ("partner_id", "=", self.id),
-                    ("plan_id", "!=", False),
-                    ("state", "in", ["sale", "done"]),
-                ]
-                if "subscription_state" in SaleOrder._fields:
-                    so_domain.append(("subscription_state", "=", "3_progress"))
-
                 mollie_company_id = SaleOrder._get_mollie_recurring_company_id()
-                if mollie_company_id:
-                    so_domain.append(("company_id", "=", mollie_company_id))
-                else:
+                active_company_ids = None
+                if not mollie_company_id:
                     active_company_ids = self.env["payment.provider"].sudo().search([
                         ("code", "=", "mollie"),
                         ("state", "!=", "disabled"),
                     ]).mapped("company_id").ids
                     if not active_company_ids:
                         return
-                    so_domain.append(("company_id", "in", active_company_ids))
 
-                orders = SaleOrder.search(so_domain)
-                for order in orders:
+                if orders is not None:
+                    candidate_orders = orders.sudo().filtered(
+                        lambda o: o.partner_id == self
+                        and o.plan_id
+                        and o.state in ("sale", "done")
+                        and not o._mollie_is_order_exempt()
+                        and (
+                            "subscription_state" not in o._fields
+                            or o.subscription_state == "3_progress"
+                        )
+                        and (
+                            o.company_id.id == mollie_company_id
+                            if mollie_company_id
+                            else o.company_id.id in active_company_ids
+                        )
+                    )
+                else:
+                    so_domain = [
+                        ("partner_id", "=", self.id),
+                        ("plan_id", "!=", False),
+                        ("state", "in", ["sale", "done"]),
+                        ("mollie_exempt", "=", False),
+                    ]
+                    if "subscription_state" in SaleOrder._fields:
+                        so_domain.append(("subscription_state", "=", "3_progress"))
+                    if mollie_company_id:
+                        so_domain.append(("company_id", "=", mollie_company_id))
+                    else:
+                        so_domain.append(("company_id", "in", active_company_ids))
+                    candidate_orders = SaleOrder.search(so_domain).filtered(
+                        lambda o: not o._mollie_is_order_exempt()
+                    )
+
+                for order in candidate_orders:
                     summary = f"Mollie Mandate Without Recurring Scope: {order.name}"
                     note = (
-                        f"<p>Partner <b>{self.name}</b> no longer has a Mollie mandate with "
+                        f"<p>Partner <b>{self.name}</b> does not have a Mollie mandate with "
                         f"<code>customer-not-present</code> scope for subscription <b>{order.name}</b> "
-                        f"(mandate status is now <b>no_recurring_scope</b>).</p>"
+                        f"(mandate status is <b>no_recurring_scope</b>).</p>"
                         f"<p>Automatic Mollie recurring charges will not run for this subscription. "
                         f"Please review the mandate or mark the subscription as exempt if paid another way.</p>"
                     )
@@ -294,9 +317,7 @@ class ResPartner(models.Model):
 
             mandates = (resp.json().get("_embedded") or {}).get("mandates") or []
             _logger.debug("Fetched %d mandate(s) for partner %s", len(mandates), partner.name)
-            had_usable_mandate = bool(
-                partner.mollie_mandate_id and partner.mollie_mandate_status == "valid"
-            )
+            prev_status = partner.mollie_mandate_status
             vals = self._mollie_parse_mandate_vals(mandates)
             partner.sudo().write(vals)
 
@@ -310,7 +331,7 @@ class ResPartner(models.Model):
                     "⚠️ No valid Mollie mandate found for partner %s (latest status=%s) — cleared stale mandate ID.",
                     partner.name, vals.get("mollie_mandate_status"),
                 )
-                if had_usable_mandate and vals.get("mollie_mandate_status") == "no_recurring_scope":
+                if prev_status != "no_recurring_scope" and vals.get("mollie_mandate_status") == "no_recurring_scope":
                     partner._mollie_notify_no_recurring_scope()
 
             self.env['res.partner'].flush_model()

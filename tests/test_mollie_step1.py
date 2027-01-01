@@ -405,6 +405,134 @@ class TestMollieStep1(TransactionCase):
         self.assertFalse(self.partner.mollie_mandate_id)
         self.assertEqual(self.partner.mollie_mandate_status, 'no_recurring_scope')
 
+    def test_mandate_no_recurring_scope_new_subscriber_exempt_confirm_and_done_activity(self):
+        """Correction A:
+        - New subscriber (no prior mandate) becoming no_recurring_scope gets 1 Finance activity.
+        - Marking that activity done + running daily sync again does NOT recreate it.
+        - Confirming a new subscription for a partner already in no_recurring_scope creates 1 activity for it.
+        - Subscriptions with mollie_exempt=True are skipped."""
+        pos_only_mandates = [
+            {
+                'id': 'mdt_new_sub_pos_only',
+                'status': 'valid',
+                'method': 'creditcard',
+                'scopes': ['customer-present'],
+                'createdAt': '2026-12-07T10:00:00+00:00',
+                'details': {'cardHolder': 'New Sub Holder', 'cardNumber': '6666'},
+            },
+        ]
+
+        # New subscriber with NO prior mandate at all
+        new_partner = self.env['res.partner'].create({
+            'name': 'Step1 New Subscriber',
+            'email': 'step1_new_sub@example.test',
+            'company_id': self.company.id,
+            'property_product_pricelist': self.pricelist.id,
+            'mollie_customer_id': 'cst_step1_new_001',
+            'mollie_mandate_id': False,
+            'mollie_mandate_status': False,
+        })
+
+        def _make_sub(partner, exempt=False, mock_mandate_on_confirm=True):
+            vals = {
+                'partner_id': partner.id,
+                'pricelist_id': self.pricelist.id,
+                'company_id': self.company.id,
+                'mollie_exempt': exempt,
+                'order_line': [(0, 0, {
+                    'product_id': self.product.id,
+                    'product_uom_qty': 1.0,
+                    'price_unit': 25.0,
+                })],
+            }
+            if self.plan and 'plan_id' in self.env['sale.order']._fields:
+                vals['plan_id'] = self.plan.id
+            so = self.env['sale.order'].sudo().create(vals)
+            if mock_mandate_on_confirm:
+                with patch.object(type(partner), 'action_fetch_mollie_mandate'):
+                    so.action_confirm()
+            else:
+                so.action_confirm()
+            if 'subscription_state' in so._fields:
+                so.sudo().write({'subscription_state': '3_progress'})
+            return so
+
+        sub_normal = _make_sub(new_partner, exempt=False)
+        sub_exempt = _make_sub(new_partner, exempt=True)
+
+        # 1. First sync transitions False -> no_recurring_scope: activity on sub_normal ONLY, NOT sub_exempt
+        with patch.object(
+            type(new_partner), '_mollie_partner_api_get',
+            return_value=self._mock_mandates_response(pos_only_mandates),
+        ):
+            new_partner.action_fetch_mollie_mandate()
+
+        self.assertEqual(new_partner.mollie_mandate_status, 'no_recurring_scope')
+        self.assertFalse(new_partner.mollie_mandate_id)
+
+        acts_normal = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', sub_normal.id),
+            ('summary', '=', f'Mollie Mandate Without Recurring Scope: {sub_normal.name}'),
+        ])
+        acts_exempt = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', sub_exempt.id),
+            ('summary', '=', f'Mollie Mandate Without Recurring Scope: {sub_exempt.name}'),
+        ])
+        self.assertEqual(len(acts_normal), 1)
+        self.assertEqual(len(acts_exempt), 0)
+
+        # 2. Finance marks the activity as done; next sync must NOT recreate it
+        acts_normal.action_done()
+        with patch.object(
+            type(new_partner), '_mollie_partner_api_get',
+            return_value=self._mock_mandates_response(pos_only_mandates),
+        ):
+            new_partner.action_fetch_mollie_mandate()
+
+        acts_after_done = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', sub_normal.id),
+            ('summary', '=', f'Mollie Mandate Without Recurring Scope: {sub_normal.name}'),
+        ])
+        self.assertEqual(len(acts_after_done), 0)
+
+        # 3. Confirming a brand-new non-exempt subscription when partner ALREADY has no_recurring_scope
+        #    must create 1 activity on the new subscription, and still 0 on sub_normal
+        with patch.object(
+            type(new_partner), '_mollie_partner_api_get',
+            return_value=self._mock_mandates_response(pos_only_mandates),
+        ):
+            sub_second = _make_sub(new_partner, exempt=False, mock_mandate_on_confirm=False)
+
+        acts_second = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', sub_second.id),
+            ('summary', '=', f'Mollie Mandate Without Recurring Scope: {sub_second.name}'),
+        ])
+        acts_normal_still_none = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', sub_normal.id),
+            ('summary', '=', f'Mollie Mandate Without Recurring Scope: {sub_normal.name}'),
+        ])
+        self.assertEqual(len(acts_second), 1)
+        self.assertEqual(len(acts_normal_still_none), 0)
+
+        # 4. Confirming an exempt subscription when partner already has no_recurring_scope creates 0 activities
+        with patch.object(
+            type(new_partner), '_mollie_partner_api_get',
+            return_value=self._mock_mandates_response(pos_only_mandates),
+        ):
+            sub_second_exempt = _make_sub(new_partner, exempt=True, mock_mandate_on_confirm=False)
+
+        acts_second_exempt = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', sub_second_exempt.id),
+            ('summary', '=', f'Mollie Mandate Without Recurring Scope: {sub_second_exempt.name}'),
+        ])
+        self.assertEqual(len(acts_second_exempt), 0)
+
     # -------------------------------------------------------------------------
     # mollie_exempt access control tests
     # -------------------------------------------------------------------------

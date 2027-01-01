@@ -45,6 +45,14 @@ class AccountMove(models.Model):
         readonly=True,
         help="Charge workflow state for the invoice-first Mollie renewal flow.",
     )
+    mollie_renewal_draft = fields.Boolean(
+        string="Mollie Renewal Draft",
+        default=False,
+        index=True,
+        copy=False,
+        readonly=True,
+        help="True when this draft invoice was created automatically by the new Mollie renewal flow.",
+    )
 
     mollie_last_payment_status = fields.Char(
         string="Mollie Last Payment Status",
