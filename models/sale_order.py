@@ -3,6 +3,8 @@ from odoo import Command, _, api, fields, models
 from odoo.exceptions import AccessError, UserError
 from odoo.tools import config
 from odoo.tools.float_utils import float_compare
+from markupsafe import escape
+import psycopg2
 import requests
 import logging
 import time
@@ -15,6 +17,12 @@ MOLLIE_TERMINAL_FAILURE_STATUSES = ("failed", "canceled", "expired", "charged_ba
 MOLLIE_PENDING_STATUSES = ("open", "pending", "authorized")
 MOLLIE_ACCEPTED_STATUSES = ("open", "pending", "authorized", "paid")
 MOLLIE_REFUSED_HTTP_STATUSES = (400, 403, 404, 410, 422)
+MOLLIE_RETRYABLE_DB_ERRORS = (
+    psycopg2.errors.SerializationFailure,
+    psycopg2.errors.LockNotAvailable,
+    psycopg2.errors.DeadlockDetected,
+)
+MOLLIE_SAVE_RESULT_MAX_ATTEMPTS = 5
 MOLLIE_CHARGEBACK_WINDOW_DAYS = 60
 MOLLIE_PAID_RECHECK_HOURS = 24
 MOLLIE_DEFAULT_RETRY_DAYS = 3
@@ -344,6 +352,12 @@ class SaleOrder(models.Model):
         ], limit=1)
         return bool(active_provider)
 
+    @staticmethod
+    def _mollie_format_move_label(move):
+        if not move:
+            return "N/A"
+        return move.name if (move.name and move.name != "/") else f"Draft #{move.id}"
+
     def _mollie_commit_cursor(self, auto_commit=None):
         """
         Commit the cursor in production using Odoo's _subscription_commit_cursor(auto_commit),
@@ -358,8 +372,70 @@ class SaleOrder(models.Model):
         else:
             self.env.cr.commit()
 
-    def _mollie_clear_hold_fields(self, reset_refused_count=True):
-        """Clear hold metadata on all orders in self."""
+    def _mollie_start_fresh_transaction(self, auto_commit=None):
+        """
+        Start a fresh PostgreSQL snapshot after an external HTTP call in production
+        (never rolls back the test cursor when auto_commit is False).
+        """
+        if auto_commit is None:
+            auto_commit = not bool(config['test_enable'] or config['test_file'])
+        if auto_commit:
+            self.env.cr.rollback()
+            self.env.invalidate_all()
+
+    def _mollie_save_post_charge_result(
+        self,
+        callback,
+        auto_commit=None,
+        payment_id=None,
+        charge_ref=None,
+        max_attempts=MOLLIE_SAVE_RESULT_MAX_ATTEMPTS,
+    ):
+        """
+        Persist a post-POST Mollie charge outcome (accepted, refused, 401/settings, or unknown)
+        with retries on retryable PostgreSQL concurrency errors (SerializationFailure,
+        LockNotAvailable, DeadlockDetected).
+        - In production (auto_commit=True): rollback + invalidate_all + short wait + retry + commit.
+        - In tests (auto_commit=False): uses a savepoint per try and NEVER rolls back the test transaction.
+        - Returns True when saved, False when all retryable attempts fail (leaving state 'started').
+        """
+        if auto_commit is None:
+            auto_commit = not bool(config['test_enable'] or config['test_file'])
+
+        for attempt_idx in range(1, max_attempts + 1):
+            try:
+                if auto_commit:
+                    callback()
+                    self.env.flush_all()
+                    self._mollie_commit_cursor(True)
+                else:
+                    with self.env.cr.savepoint():
+                        callback()
+                        self.env.flush_all()
+                return True
+            except MOLLIE_RETRYABLE_DB_ERRORS as db_err:
+                _logger.warning(
+                    "⚠️ Retryable DB error saving Mollie charge result "
+                    "(attempt %d/%d, charge_ref=%s, payment_id=%s): %s",
+                    attempt_idx, max_attempts, charge_ref, payment_id, db_err,
+                )
+                if auto_commit:
+                    self.env.cr.rollback()
+                    self.env.invalidate_all()
+                else:
+                    self.env.invalidate_all()
+                if attempt_idx < max_attempts:
+                    time.sleep(0.1 * attempt_idx if auto_commit else 0.01)
+
+        _logger.error(
+            "❌ Exhausted %d attempts saving Mollie charge result (charge_ref=%s, payment_id=%s). "
+            "Invoice stays in 'started' state for recovery and will NOT be posted.",
+            max_attempts, charge_ref, payment_id,
+        )
+        return False
+
+    def _mollie_clear_hold_fields(self, reset_refused_count=True, clear_payment_exception=False):
+        """Clear hold metadata (and optionally payment_exception) on all orders in self."""
         if not self:
             return
         vals = {
@@ -370,6 +446,8 @@ class SaleOrder(models.Model):
         }
         if reset_refused_count:
             vals["mollie_refused_count"] = 0
+        if clear_payment_exception and "payment_exception" in self._fields:
+            vals["payment_exception"] = False
         self.sudo().write(vals)
 
     def _mollie_put_on_hold(
@@ -385,7 +463,7 @@ class SaleOrder(models.Model):
         - Saves hold fields and ensures payment_exception = True first.
         - Posts one internal note (mail.mt_note, no customer email) per order inside a savepoint.
         - Schedules one Finance activity (or one per day when per_day_activity_summary is set)
-          inside a savepoint.
+          inside a savepoint, with HTML-escaped content.
         An error in chatter or activity creation NEVER prevents the HOLD from being saved.
         """
         now = fields.Datetime.now()
@@ -399,7 +477,7 @@ class SaleOrder(models.Model):
             hold_vals["payment_exception"] = True
         self.sudo().write(hold_vals)
 
-        inv_label = (invoice.name if (invoice and invoice.name and invoice.name != "/") else f"Draft #{invoice.id}") if invoice else "N/A"
+        inv_label = self._mollie_format_move_label(invoice)
         body = f"⏸️ Mollie renewal placed on hold ({reason}) for {inv_label}: {note}"
         for order in self:
             try:
@@ -415,9 +493,9 @@ class SaleOrder(models.Model):
         company = (invoice.company_id if invoice else False) or primary_order.company_id
         order_names = ", ".join(self.mapped("name"))
         activity_note = (
-            f"<p>Subscription renewal <b>{order_names}</b> (Invoice: <b>{inv_label}</b>) "
-            f"was placed on Mollie hold (<b>{reason}</b>).</p>"
-            f"<p>{note}</p>"
+            f"<p>Subscription renewal <b>{escape(order_names)}</b> (Invoice: <b>{escape(inv_label)}</b>) "
+            f"was placed on Mollie hold (<b>{escape(reason)}</b>).</p>"
+            f"<p>{escape(note or '')}</p>"
             f"<p>The invoice remains a draft and has not been posted.</p>"
         )
         try:
@@ -446,11 +524,32 @@ class SaleOrder(models.Model):
                 order_names, reason, act_err,
             )
 
-    def _mollie_mark_charge_unknown(self, invoice, note, auto_commit=None):
-        """Mark invoice charge state as 'unknown', place order(s) on HOLD 'unknown', and commit."""
-        invoice.sudo().write({"mollie_charge_state": "unknown"})
-        self._mollie_put_on_hold(invoice, "unknown", note, retry_date=False)
-        self._mollie_commit_cursor(auto_commit)
+    def _mollie_mark_charge_unknown(
+        self,
+        invoice,
+        note,
+        auto_commit=None,
+        payment_id=None,
+        charge_ref=None,
+    ):
+        """
+        Mark invoice charge state as 'unknown' (saving payment_id when known),
+        place order(s) on HOLD 'unknown', and commit using the retryable save helper.
+        """
+        inv_vals = {"mollie_charge_state": "unknown"}
+        if payment_id:
+            inv_vals["mollie_payment_id"] = payment_id
+
+        def _write_unknown():
+            invoice.sudo().write(inv_vals)
+            self._mollie_put_on_hold(invoice, "unknown", note, retry_date=False)
+
+        return self._mollie_save_post_charge_result(
+            _write_unknown,
+            auto_commit=auto_commit,
+            payment_id=payment_id,
+            charge_ref=charge_ref,
+        )
 
     def _mollie_lock_orders_and_invoice(self, invoice):
         """
@@ -932,6 +1031,16 @@ class SaleOrder(models.Model):
             )
             return
 
+        # Pre-charge guard (Bug 3): draft already carrying a Mollie payment ID (not refused) -> HOLD unknown
+        if invoice.mollie_payment_id and invoice.mollie_charge_state != "refused":
+            self._mollie_put_on_hold(
+                invoice,
+                "unknown",
+                f"Draft invoice already has Mollie payment {invoice.mollie_payment_id} (charge_state={invoice.mollie_charge_state or 'empty'}).",
+                retry_date=False,
+            )
+            return
+
         auto_commit = not bool(config['test_enable'] or config['test_file'])
         today = fields.Date.today()
         daily_settings_summary = f"Mollie Renewal Settings Error ({company.name}, {today.isoformat()})"
@@ -1064,10 +1173,19 @@ class SaleOrder(models.Model):
 
                 other_moves = linked_moves - invoice
                 if other_moves:
+                    other_labels = ", ".join(self._mollie_format_move_label(m) for m in other_moves)
                     self._mollie_put_on_hold(
                         invoice,
                         "blocked",
-                        f"Second renewal on the same day: order {order.name} was already charged today via {order.last_payment_id} for {', '.join(other_moves.mapped('name'))}.",
+                        f"Second renewal on the same day: order {order.name} was already charged today via {order.last_payment_id} for {other_labels}.",
+                        retry_date=False,
+                    )
+                    return
+                if invoice in linked_moves:
+                    self._mollie_put_on_hold(
+                        invoice,
+                        "unknown",
+                        f"Order {order.name} was already charged today via {order.last_payment_id} (status={order.mollie_last_payment_status}) for this same invoice.",
                         retry_date=False,
                     )
                     return
@@ -1109,6 +1227,7 @@ class SaleOrder(models.Model):
 
         db_charge_state = move_row[2]
         db_charge_attempt = move_row[3] or 0
+        db_payment_id = move_row[4]
         if db_charge_state in ("started", "accepted", "unknown"):
             _logger.info(
                 "⏭️ Invoice %s already has mollie_charge_state='%s' — skipping charge (will be handled by recovery).",
@@ -1116,19 +1235,19 @@ class SaleOrder(models.Model):
             )
             return
 
-        # --- Stage 5: Save 'started' + Commit #1 BEFORE POST ---
+        if db_payment_id and db_charge_state != "refused":
+            self._mollie_put_on_hold(
+                invoice,
+                "unknown",
+                f"Draft invoice already has Mollie payment {db_payment_id} under lock (charge_state={db_charge_state or 'empty'}).",
+                retry_date=False,
+            )
+            return
+
+        # --- Stage 5: Build EVERYTHING before Commit #1 (zero ORM reads or SQL between Commit #1 and POST!) ---
         attempt = db_charge_attempt + 1
         charge_ref = f"{invoice.id}-{attempt}"
         started_at = fields.Datetime.now()
-        invoice.sudo().write({
-            "mollie_charge_attempt": attempt,
-            "mollie_charge_ref": charge_ref,
-            "mollie_charge_started_at": started_at,
-            "mollie_charge_state": "started",
-        })
-        self._mollie_commit_cursor(auto_commit)  # Commit #1
-
-        # --- Stage 6: POST to Mollie (everything after Commit #1 is unsafe to repeat) ---
         amount = round(invoice.amount_total, 2)
         currency_name = (invoice.currency_id.name if invoice.currency_id else None) or primary_order.currency_id.name or "EUR"
         renewal_date = (
@@ -1139,6 +1258,9 @@ class SaleOrder(models.Model):
         idempotency_key = f"mollie-renewal-{charge_ref}"
         webhook_url = primary_order._get_mollie_webhook_url()
         order_names_str = ", ".join(self.mapped("name"))
+        retry_days = primary_order._get_mollie_retry_days()
+        invoice_id = invoice.id
+        company_id = company.id
 
         payload = {
             "amount": {"currency": currency_name, "value": f"{amount:.2f}"},
@@ -1148,10 +1270,10 @@ class SaleOrder(models.Model):
             "sequenceType": "recurring",
             "metadata": {
                 "charge_ref": charge_ref,
-                "invoice_id": invoice.id,
+                "invoice_id": invoice_id,
                 "order_id": primary_order.id,
-                "order_ids": self.ids,
-                "company_id": company.id,
+                "order_ids": list(self.ids),
+                "company_id": company_id,
                 "renewal_date": renewal_date.isoformat(),
             },
         }
@@ -1163,6 +1285,18 @@ class SaleOrder(models.Model):
             "Content-Type": "application/json",
         }
 
+        invoice.sudo().write({
+            "mollie_charge_attempt": attempt,
+            "mollie_charge_ref": charge_ref,
+            "mollie_charge_started_at": started_at,
+            "mollie_charge_state": "started",
+        })
+        self.env.flush_all()
+        self._mollie_commit_cursor(auto_commit)  # Commit #1
+
+        # --- Stage 6: POST to Mollie (NO ORM reads and NO SQL between Commit #1 and Mollie's answer!) ---
+        response = None
+        post_error = None
         try:
             response = primary_order._mollie_api_request(
                 method="POST",
@@ -1172,14 +1306,21 @@ class SaleOrder(models.Model):
                 idempotency_key=idempotency_key,
             )
         except Exception as req_err:
+            post_error = req_err
             _logger.exception(
                 "⚠️ Mollie POST exception for invoice %s (charge_ref=%s) — marking unknown: %s",
-                invoice.id, charge_ref, req_err,
+                invoice_id, charge_ref, req_err,
             )
+
+        # Start a fresh DB snapshot before the first read or write after the POST (Bug 1b)
+        self._mollie_start_fresh_transaction(auto_commit)
+
+        if post_error is not None:
             self._mollie_mark_charge_unknown(
                 invoice,
-                f"Mollie API request failed (charge_ref={charge_ref}): {req_err}",
+                f"Mollie API request failed (charge_ref={charge_ref}): {post_error}",
                 auto_commit=auto_commit,
+                charge_ref=charge_ref,
             )
             return
 
@@ -1188,23 +1329,28 @@ class SaleOrder(models.Model):
                 invoice,
                 f"Mollie API returned no response (charge_ref={charge_ref}).",
                 auto_commit=auto_commit,
+                charge_ref=charge_ref,
             )
             return
 
         status_code = getattr(response, "status_code", None)
 
-        # --- Stage 7: Classify answer ---
+        # --- Stage 7: Classify answer & persist through retryable save helper ---
         # 7A. HTTP 401 -> settings (not charged)
         if status_code == 401:
-            invoice.sudo().write({"mollie_charge_state": "refused"})
-            self._mollie_put_on_hold(
-                invoice,
-                "settings",
-                f"Mollie API returned HTTP 401 Unauthorized (charge_ref={charge_ref}). Check the API key.",
-                retry_date=next_day_retry,
-                per_day_activity_summary=daily_settings_summary,
+            def _save_401():
+                invoice.sudo().write({"mollie_charge_state": "refused"})
+                self._mollie_put_on_hold(
+                    invoice,
+                    "settings",
+                    f"Mollie API returned HTTP 401 Unauthorized (charge_ref={charge_ref}). Check the API key.",
+                    retry_date=next_day_retry,
+                    per_day_activity_summary=daily_settings_summary,
+                )
+
+            self._mollie_save_post_charge_result(
+                _save_401, auto_commit=auto_commit, charge_ref=charge_ref
             )
-            self._mollie_commit_cursor(auto_commit)
             return
 
         # 7B. HTTP 400 / 403 / 404 / 410 / 422 -> Refused
@@ -1212,26 +1358,35 @@ class SaleOrder(models.Model):
             err_detail = ""
             try:
                 err_data = response.json() if response.content else {}
-                err_detail = err_data.get("detail") or err_data.get("title") or str(err_data)
+                if isinstance(err_data, dict):
+                    err_detail = err_data.get("detail") or err_data.get("title") or str(err_data)
+                else:
+                    err_detail = str(err_data)
             except Exception:
                 err_detail = (getattr(response, "text", "") or "")[:500]
-            retry_days = primary_order._get_mollie_retry_days()
-            invoice.sudo().write({"mollie_charge_state": "refused"})
-            now = fields.Datetime.now()
-            for order in self:
-                order.sudo().write({
-                    "mollie_last_payment_status": "refused",
-                    "mollie_last_payment_paid": False,
-                    "mollie_last_payment_checked_at": now,
-                    "mollie_refused_count": (order.mollie_refused_count or 0) + 1,
-                })
-            self._mollie_put_on_hold(
-                invoice,
-                "refused",
-                f"Mollie refused charge (HTTP {status_code}): {err_detail or 'no details'}",
-                retry_date=today + datetime.timedelta(days=retry_days),
+
+            refused_retry_date = today + datetime.timedelta(days=retry_days)
+
+            def _save_http_refused():
+                now = fields.Datetime.now()
+                invoice.sudo().write({"mollie_charge_state": "refused"})
+                for order in self:
+                    order.sudo().write({
+                        "mollie_last_payment_status": "refused",
+                        "mollie_last_payment_paid": False,
+                        "mollie_last_payment_checked_at": now,
+                        "mollie_refused_count": (order.mollie_refused_count or 0) + 1,
+                    })
+                self._mollie_put_on_hold(
+                    invoice,
+                    "refused",
+                    f"Mollie refused charge (HTTP {status_code}): {err_detail or 'no details'}",
+                    retry_date=refused_retry_date,
+                )
+
+            self._mollie_save_post_charge_result(
+                _save_http_refused, auto_commit=auto_commit, charge_ref=charge_ref
             )
-            self._mollie_commit_cursor(auto_commit)
             return
 
         # 7C. Any status other than 200/201 (e.g. 409, 429, 5xx) -> Unknown
@@ -1240,121 +1395,156 @@ class SaleOrder(models.Model):
                 invoice,
                 f"Mollie returned unexpected HTTP {status_code} (charge_ref={charge_ref}).",
                 auto_commit=auto_commit,
+                charge_ref=charge_ref,
             )
             return
 
-        # 7D. HTTP 200/201: parse JSON strictly; empty/invalid JSON or missing id -> Unknown!
+        # 7D. HTTP 200/201: parse EVERYTHING inside one try; any error -> Unknown (keeping payment_id if parsed!)
+        payment_id = None
+        payment_status = ""
+        charged_amount = amount
+        paid_at = False
+        mollie_method_code = None
+
         try:
             if not getattr(response, "content", None):
                 raise ValueError("Empty response body on HTTP 200/201")
             data = response.json()
             if not isinstance(data, dict) or not data:
                 raise ValueError("Empty or non-object JSON payload on HTTP 200/201")
-        except Exception as json_err:
+
+            raw_id = data.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                payment_id = raw_id.strip()
+            if not payment_id:
+                raise ValueError(f"Mollie HTTP {status_code} response missing payment id")
+
+            raw_status = data.get("status")
+            payment_status = raw_status.strip() if isinstance(raw_status, str) else ""
+
+            if payment_status in MOLLIE_ACCEPTED_STATUSES:
+                raw_amount = data.get("amount")
+                if raw_amount is not None:
+                    if not isinstance(raw_amount, dict):
+                        raise ValueError(
+                            f"Invalid Mollie 'amount' field (expected object, got {type(raw_amount).__name__})"
+                        )
+                    raw_val = raw_amount.get("value")
+                    if raw_val is not None and raw_val != "":
+                        parsed_amt = float(raw_val)
+                        if parsed_amt > 0:
+                            charged_amount = parsed_amt
+
+                raw_method = data.get("method")
+                mollie_method_code = raw_method if isinstance(raw_method, str) else None
+
+                if payment_status == "paid" and data.get("paidAt"):
+                    try:
+                        paid_at = date_parser.isoparse(data["paidAt"]).replace(tzinfo=None)
+                    except Exception:
+                        paid_at = False
+        except Exception as parse_err:
             self._mollie_mark_charge_unknown(
                 invoice,
-                f"Invalid/empty JSON response on HTTP {status_code} (charge_ref={charge_ref}): {json_err}",
+                f"Invalid Mollie HTTP {status_code} response (charge_ref={charge_ref}): {parse_err}",
                 auto_commit=auto_commit,
+                payment_id=payment_id,
+                charge_ref=charge_ref,
             )
             return
-
-        payment_id = (data.get("id") or "").strip() if isinstance(data.get("id"), str) else ""
-        if not payment_id:
-            self._mollie_mark_charge_unknown(
-                invoice,
-                f"Mollie HTTP {status_code} response missing payment id (charge_ref={charge_ref}).",
-                auto_commit=auto_commit,
-            )
-            return
-
-        payment_status = (data.get("status") or "").strip()
 
         # 7E. HTTP 200/201 with immediate terminal refusal status -> Refused
         if payment_status in ("failed", "canceled", "expired"):
-            retry_days = primary_order._get_mollie_retry_days()
-            now = fields.Datetime.now()
-            invoice.sudo().write({
-                "mollie_payment_id": payment_id,
-                "mollie_charge_state": "refused",
-            })
-            for order in self:
-                order.sudo().write({
-                    "last_payment_id": payment_id,
-                    "mollie_last_payment_status": payment_status,
-                    "mollie_last_payment_paid": False,
-                    "mollie_last_payment_checked_at": now,
-                    "mollie_refused_count": (order.mollie_refused_count or 0) + 1,
+            refused_retry_date = today + datetime.timedelta(days=retry_days)
+
+            def _save_status_refused():
+                now = fields.Datetime.now()
+                invoice.sudo().write({
+                    "mollie_payment_id": payment_id,
+                    "mollie_charge_state": "refused",
                 })
-            self._mollie_put_on_hold(
-                invoice,
-                "refused",
-                f"Mollie payment {payment_id} immediately returned status '{payment_status}'.",
-                retry_date=today + datetime.timedelta(days=retry_days),
+                for order in self:
+                    order.sudo().write({
+                        "last_payment_id": payment_id,
+                        "mollie_last_payment_status": payment_status,
+                        "mollie_last_payment_paid": False,
+                        "mollie_last_payment_checked_at": now,
+                        "mollie_refused_count": (order.mollie_refused_count or 0) + 1,
+                    })
+                self._mollie_put_on_hold(
+                    invoice,
+                    "refused",
+                    f"Mollie payment {payment_id} immediately returned status '{payment_status}'.",
+                    retry_date=refused_retry_date,
+                )
+
+            self._mollie_save_post_charge_result(
+                _save_status_refused,
+                auto_commit=auto_commit,
+                payment_id=payment_id,
+                charge_ref=charge_ref,
             )
-            self._mollie_commit_cursor(auto_commit)
             return
 
-        # 7F. HTTP 200/201 with unexpected/missing status -> Unknown
+        # 7F. HTTP 200/201 with unexpected/missing/charged_back status -> Unknown (saving payment_id!)
         if payment_status not in MOLLIE_ACCEPTED_STATUSES:
             self._mollie_mark_charge_unknown(
                 invoice,
                 f"Mollie payment {payment_id} returned unexpected status '{payment_status}' (charge_ref={charge_ref}).",
                 auto_commit=auto_commit,
+                payment_id=payment_id,
+                charge_ref=charge_ref,
             )
             return
 
-        # --- Stage 7G: Accepted! Save payment_id, state='accepted', and order payment fields FIRST, then Commit #2 ---
-        now = fields.Datetime.now()
+        # --- Stage 7G: Accepted! Save payment_id, state='accepted', and order payment fields FIRST + Commit #2 ---
         is_paid = (payment_status == "paid")
-        charged_amount = amount
-        amount_data = data.get("amount") or {}
-        try:
-            parsed_amt = float(amount_data.get("value") or 0.0)
-            if parsed_amt > 0:
-                charged_amount = parsed_amt
-        except (ValueError, TypeError):
-            pass
 
-        paid_at = False
-        if is_paid and data.get("paidAt"):
-            try:
-                paid_at = date_parser.isoparse(data["paidAt"]).replace(tzinfo=None)
-            except Exception:
-                paid_at = False
+        def _save_accepted():
+            now = fields.Datetime.now()
+            invoice.sudo().write({
+                "mollie_payment_id": payment_id,
+                "mollie_charge_state": "accepted",
+            })
+            self.sudo().write({
+                "last_payment_id": payment_id,
+                "mollie_last_payment_status": payment_status,
+                "mollie_last_payment_amount": charged_amount,
+                "mollie_last_payment_checked_at": now,
+                "mollie_last_charged_date": today,
+                "mollie_last_payment_paid": is_paid,
+                "mollie_last_payment_paid_at": (paid_at or now) if is_paid else False,
+                "mollie_partial_chargeback": False,
+                "mollie_charged_back_amount": 0.0,
+            })
 
         try:
-            with self.env.cr.savepoint():
-                invoice.sudo().write({
-                    "mollie_payment_id": payment_id,
-                    "mollie_charge_state": "accepted",
-                })
-                self.sudo().write({
-                    "last_payment_id": payment_id,
-                    "mollie_last_payment_status": payment_status,
-                    "mollie_last_payment_amount": charged_amount,
-                    "mollie_last_payment_checked_at": now,
-                    "mollie_last_charged_date": today,
-                    "mollie_last_payment_paid": is_paid,
-                    "mollie_last_payment_paid_at": (paid_at or now) if is_paid else False,
-                    "mollie_partial_chargeback": False,
-                    "mollie_charged_back_amount": 0.0,
-                })
-            self._mollie_commit_cursor(auto_commit)  # Commit #2
+            saved_accepted = self._mollie_save_post_charge_result(
+                _save_accepted,
+                auto_commit=auto_commit,
+                payment_id=payment_id,
+                charge_ref=charge_ref,
+            )
         except Exception as save_err:
             _logger.exception(
-                "❌ Failed to save accepted Mollie charge %s for invoice %s — marking unknown: %s",
-                payment_id, invoice.id, save_err,
+                "❌ Non-retryable error saving accepted Mollie charge %s for invoice %s — marking unknown: %s",
+                payment_id, invoice_id, save_err,
             )
             self._mollie_mark_charge_unknown(
                 invoice,
                 f"Failed to persist accepted Mollie charge {payment_id} (charge_ref={charge_ref}): {save_err}",
                 auto_commit=auto_commit,
+                payment_id=payment_id,
+                charge_ref=charge_ref,
             )
+            return
+
+        if not saved_accepted:
+            # All retryable attempts failed; state stays 'started' for Step 3 recovery. NEVER post!
             return
 
         # --- Stage 7H: Create payment.transaction in its own savepoint (error must not undo 7G or stop posting) ---
         tx = self.env["payment.transaction"]
-        mollie_method_code = data.get("method")
         try:
             with self.env.cr.savepoint():
                 tx = primary_order._mollie_find_or_create_transaction(
@@ -1366,13 +1556,13 @@ class SaleOrder(models.Model):
         except Exception as tx_err:
             _logger.exception(
                 "⚠️ Failed to create payment.transaction for accepted Mollie payment %s (invoice %s) — continuing to post: %s",
-                payment_id, invoice.id, tx_err,
+                payment_id, invoice_id, tx_err,
             )
             tx = self.env["payment.transaction"]
 
-        # --- Stage 8a & 8b: Post invoice (preserving self & invoice context for Monta), clear holds, Commit #3 ---
+        # --- Stage 8a & 8b: Post invoice (preserving self & invoice context for Monta), clear holds + payment_exception, Commit #3 ---
         res = super()._process_auto_invoice(invoice)
-        self._mollie_clear_hold_fields(reset_refused_count=True)
+        self._mollie_clear_hold_fields(reset_refused_count=True, clear_payment_exception=True)
         self._mollie_commit_cursor(auto_commit)  # Commit #3
 
         # --- Stage 8c: Paid / pending handler in its own savepoint with try/except, then Commit #4 ---
@@ -1406,15 +1596,16 @@ class SaleOrder(models.Model):
                 "⚠️ Mollie %s handler failed after posting invoice %s (%s): %s",
                 payment_status, invoice.name, payment_id, handler_err,
             )
+            inv_label = self._mollie_format_move_label(invoice)
             try:
                 with self.env.cr.savepoint():
                     primary_order.with_company(company)._mollie_schedule_finance_activity(
                         invoice,
                         summary=f"Mollie Post-Charge Finalization Failed: {payment_id}",
                         note=(
-                            f"<p>Mollie payment <b>{payment_id}</b> (status: <b>{payment_status}</b>) was accepted "
-                            f"and invoice <b>{invoice.name}</b> was posted, but recording the payment/transaction "
-                            f"in Odoo failed:</p><pre>{handler_err}</pre>"
+                            f"<p>Mollie payment <b>{escape(payment_id)}</b> (status: <b>{escape(payment_status)}</b>) was accepted "
+                            f"and invoice <b>{escape(inv_label)}</b> was posted, but recording the payment/transaction "
+                            f"in Odoo failed:</p><pre>{escape(str(handler_err))}</pre>"
                             f"<p>The invoice remains posted and the 5-minute status job will finish it.</p>"
                         ),
                     )

@@ -552,18 +552,12 @@ class TestMollieStep2(TransactionCase):
         daily_summary = f'Mollie Renewal Settings Error ({self.company.name}, {today.isoformat()})'
         order2 = self._create_subscription_order(partner=self.partner, price=40.0)
 
-        # 9a. Missing API key on order 1 (using fresh provider without API key)
-        no_key_provider = self.env['payment.provider'].create({
-            'name': 'Step2 No Key Provider',
-            'code': 'mollie',
-            'state': 'test',
-            'company_id': self.company.id,
-            'journal_id': self.mollie_journal.id,
-            'mollie_api_key': False,
-        })
+        # 9a. Missing API key on order 1 (patch _mollie_get_safe_api_key; Odoo forbids active provider without key)
         inv1 = self._create_draft_invoice(self.order)
-        with patch.object(type(self.order), '_get_mollie_provider', return_value=no_key_provider), \
-             patch.object(type(self.order), '_mollie_api_request') as mock_api:
+        with patch.object(
+            type(self.order), '_mollie_get_safe_api_key',
+            return_value=(None, 'Mollie API key is empty on provider.'),
+        ), patch.object(type(self.order), '_mollie_api_request') as mock_api:
             self.order._process_auto_invoice(inv1)
         mock_api.assert_not_called()
         self.assertEqual(inv1.state, 'draft')
@@ -585,18 +579,22 @@ class TestMollieStep2(TransactionCase):
     # 10. No journal / no Mollie method line on provider -> HOLD settings, no POST
     # -------------------------------------------------------------------------
     def test_no_journal_or_method_line_holds_settings_no_post(self):
-        # 10a. No journal on provider (fresh provider so staging provider is untouched)
+        # 10a. No journal on provider (clear via SQL on a fresh provider and invalidate cache)
         no_journal_provider = self.env['payment.provider'].create({
             'name': 'Step2 No Journal Provider',
             'code': 'mollie',
             'state': 'test',
             'company_id': self.company.id,
-            'journal_id': False,
+            'journal_id': self.mollie_journal.id,
             'mollie_api_key': 'test_step2_mock_key',
         })
-        if no_journal_provider.journal_id:
-            no_journal_provider.journal_id = False
+        self.env.cr.execute(
+            "UPDATE payment_provider SET journal_id = NULL WHERE id = %s",
+            (no_journal_provider.id,),
+        )
+        self.env.invalidate_all()
         self.assertFalse(no_journal_provider.journal_id)
+
         inv1 = self._create_draft_invoice(self.order)
         with patch.object(type(self.order), '_get_mollie_provider', return_value=no_journal_provider), \
              patch.object(type(self.order), '_mollie_api_request') as mock_api:
@@ -606,6 +604,7 @@ class TestMollieStep2(TransactionCase):
         self.assertEqual(self.order.mollie_hold_reason, 'settings')
 
         # 10b. Journal present, but no inbound payment method line linked to Mollie provider
+        # Delete the line via SQL (Odoo forbids deleting an active provider's method line via ORM)
         empty_journal = self.env['account.journal'].create({
             'name': 'Step2 Empty Bank',
             'type': 'bank',
@@ -621,10 +620,11 @@ class TestMollieStep2(TransactionCase):
             'journal_id': empty_journal.id,
             'mollie_api_key': 'test_step2_mock_key',
         })
-        # Ensure empty_journal has no inbound payment method line linked to no_method_provider
-        empty_journal.inbound_payment_method_line_ids.filtered(
-            lambda l: l.payment_provider_id == no_method_provider
-        ).unlink()
+        self.env.cr.execute(
+            "DELETE FROM account_payment_method_line WHERE journal_id = %s AND payment_provider_id = %s",
+            (empty_journal.id, no_method_provider.id),
+        )
+        self.env.invalidate_all()
 
         self.order._mollie_clear_hold_fields()
         inv2 = self._create_draft_invoice(self.order)
@@ -808,10 +808,15 @@ class TestMollieStep2(TransactionCase):
             'method': 'directdebit',
             'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
         })
+        raised = False
         with patch.object(type(self.order), '_mollie_api_request', return_value=resp) as mock_api, \
              patch.object(type(inv), 'action_post', side_effect=RuntimeError('Simulated posting error')):
-            with self.assertRaises(RuntimeError):
+            try:
                 self.order._process_auto_invoice(inv)
+            except RuntimeError:
+                raised = True
+        if not raised:
+            self.fail('Expected action_post to raise RuntimeError')
 
         self.assertEqual(mock_api.call_count, 1)
         self.assertEqual(inv.state, 'draft')
@@ -1044,3 +1049,247 @@ class TestMollieStep2(TransactionCase):
         with patch.object(type(self.order), '_subscription_commit_cursor', create=True) as mock_sub_commit:
             self.order._mollie_commit_cursor()
         mock_sub_commit.assert_not_called()
+
+    # -------------------------------------------------------------------------
+    # 24. Bug 1a: ZERO SQL between Commit #1 and the POST
+    # -------------------------------------------------------------------------
+    def test_no_sql_between_commit_1_and_post(self):
+        inv = self._create_draft_invoice(self.order)
+        resp = self._mock_http_response(201, {
+            'id': 'tr_step2_nosql_001',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        orig_commit = type(self.order)._mollie_commit_cursor
+        state = {'commit_count': 0, 'sql_after_commit1': None, 'sql_at_post': None}
+
+        def _spy_commit(order_self, auto_commit=None):
+            res = orig_commit(order_self, auto_commit=auto_commit)
+            state['commit_count'] += 1
+            if state['commit_count'] == 1:
+                state['sql_after_commit1'] = self.env.cr.sql_log_count
+            return res
+
+        def _spy_post(order_self, **kwargs):
+            state['sql_at_post'] = self.env.cr.sql_log_count
+            return resp
+
+        with patch.object(type(self.order), '_mollie_commit_cursor', _spy_commit), \
+             patch.object(type(self.order), '_mollie_api_request', _spy_post):
+            self.order._process_auto_invoice(inv)
+
+        self.assertIsNotNone(state['sql_after_commit1'], 'Commit #1 must run before POST')
+        self.assertEqual(
+            state['sql_at_post'], state['sql_after_commit1'],
+            'Zero SQL queries may run between Commit #1 and the Mollie POST',
+        )
+        self.assertEqual(inv.state, 'posted')
+
+    # -------------------------------------------------------------------------
+    # 25. Bug 1c: save helper retries SerializationFailure -> accepted saved, 1 POST
+    # -------------------------------------------------------------------------
+    def test_save_helper_retries_serialization_failure_and_saves_accepted(self):
+        inv = self._create_draft_invoice(self.order)
+        resp = self._mock_http_response(201, {
+            'id': 'tr_step2_retry_ok_001',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        orig_write = type(self.order).write
+        attempts = {'count': 0}
+
+        def _flaky_write(order_self, vals):
+            if 'last_payment_id' in vals and vals.get('last_payment_id') == 'tr_step2_retry_ok_001':
+                attempts['count'] += 1
+                if attempts['count'] == 1:
+                    raise psycopg2.errors.SerializationFailure('could not serialize access due to concurrent update')
+            return orig_write(order_self, vals)
+
+        with patch.object(type(self.order), '_mollie_api_request', return_value=resp) as mock_api, \
+             patch.object(type(self.order), 'write', _flaky_write):
+            self.order._process_auto_invoice(inv)
+
+        mock_api.assert_called_once()
+        self.assertEqual(attempts['count'], 2)
+        self.assertEqual(inv.state, 'posted')
+        self.assertEqual(inv.mollie_charge_state, 'accepted')
+        self.assertEqual(inv.mollie_payment_id, 'tr_step2_retry_ok_001')
+        self.assertEqual(self.order.last_payment_id, 'tr_step2_retry_ok_001')
+
+    # -------------------------------------------------------------------------
+    # 26. Bug 1e: save helper fails every time -> stays draft & 'started', no 2nd POST
+    # -------------------------------------------------------------------------
+    def test_save_helper_fails_every_time_leaves_started_and_no_second_post(self):
+        inv = self._create_draft_invoice(self.order)
+        resp = self._mock_http_response(201, {
+            'id': 'tr_step2_retry_fail_001',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        orig_write = type(self.order).write
+        attempts = {'count': 0}
+
+        def _always_fail_write(order_self, vals):
+            if 'last_payment_id' in vals and vals.get('last_payment_id') == 'tr_step2_retry_fail_001':
+                attempts['count'] += 1
+                raise psycopg2.errors.SerializationFailure('could not serialize access due to concurrent update')
+            return orig_write(order_self, vals)
+
+        with patch.object(type(self.order), '_mollie_api_request', return_value=resp) as mock_api, \
+             patch.object(type(self.order), 'write', _always_fail_write):
+            self.order._process_auto_invoice(inv)
+
+        mock_api.assert_called_once()
+        self.assertEqual(attempts['count'], 5)
+        self.assertEqual(inv.state, 'draft')
+        self.assertEqual(inv.mollie_charge_state, 'started')
+
+        # Next call MUST NOT send a second POST
+        with patch.object(type(self.order), '_mollie_api_request') as mock_api_2:
+            self.order._process_auto_invoice(inv)
+        mock_api_2.assert_not_called()
+
+    # -------------------------------------------------------------------------
+    # 27. Bug 2: payment_exception is False at the exact moment of Commit #3
+    # -------------------------------------------------------------------------
+    def test_payment_exception_is_false_at_commit_3(self):
+        if 'payment_exception' not in self.order._fields:
+            return
+        self.order.sudo().write({'payment_exception': True})
+        inv = self._create_draft_invoice(self.order)
+        resp = self._mock_http_response(201, {
+            'id': 'tr_step2_payexc_001',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        orig_commit = type(self.order)._mollie_commit_cursor
+        observed = {'commit_calls': 0, 'pay_exc_at_commit3': None, 'inv_state_at_commit3': None}
+
+        def _spy_commit(order_self, auto_commit=None):
+            observed['commit_calls'] += 1
+            # Commit #1 = started, Commit #2 (inside save helper when auto_commit=True; in tests save helper
+            # uses savepoint so _mollie_commit_cursor calls are: #1 started, #2 Commit #3 after post, #3 Commit #4)
+            if inv.state == 'posted' and observed['pay_exc_at_commit3'] is None:
+                observed['pay_exc_at_commit3'] = self.order.payment_exception
+                observed['inv_state_at_commit3'] = inv.state
+            return orig_commit(order_self, auto_commit=auto_commit)
+
+        with patch.object(type(self.order), '_mollie_api_request', return_value=resp), \
+             patch.object(type(self.order), '_mollie_commit_cursor', _spy_commit):
+            self.order._process_auto_invoice(inv)
+
+        self.assertEqual(observed['inv_state_at_commit3'], 'posted')
+        self.assertFalse(observed['pay_exc_at_commit3'])
+
+    # -------------------------------------------------------------------------
+    # 28. Bug 3a: draft with mollie_payment_id and empty state -> HOLD unknown, no POST
+    # -------------------------------------------------------------------------
+    def test_draft_with_mollie_payment_id_and_empty_state_holds_unknown(self):
+        inv = self._create_draft_invoice(self.order)
+        inv.sudo().write({
+            'mollie_payment_id': 'tr_step2_preexisting_001',
+            'mollie_charge_state': False,
+        })
+        with patch.object(type(self.order), '_mollie_api_request') as mock_api:
+            self.order._process_auto_invoice(inv)
+
+        mock_api.assert_not_called()
+        self.assertEqual(inv.state, 'draft')
+        self.assertEqual(self.order.mollie_hold_reason, 'unknown')
+
+    # -------------------------------------------------------------------------
+    # 29. Bug 3b: charged today and linked to the same invoice -> HOLD unknown, no POST
+    # -------------------------------------------------------------------------
+    def test_charged_today_linked_to_same_invoice_holds_unknown(self):
+        today = fields.Date.today()
+        inv = self._create_draft_invoice(self.order)
+        # Link via payment.transaction while keeping inv.mollie_payment_id empty to exercise check 2g directly
+        tx = self.order._mollie_find_or_create_transaction(
+            'tr_step2_same_inv_today', 40.0, invoice=inv, mollie_method_code='directdebit',
+        )
+        inv.sudo().write({'mollie_payment_id': False, 'mollie_charge_state': False})
+        self.assertIn(inv, tx.invoice_ids)
+
+        self.order.sudo().write({
+            'last_payment_id': 'tr_step2_same_inv_today',
+            'mollie_last_payment_status': 'pending',
+            'mollie_last_charged_date': today,
+        })
+        with patch.object(type(self.order), '_mollie_api_request') as mock_api:
+            self.order._process_auto_invoice(inv)
+
+        mock_api.assert_not_called()
+        self.assertEqual(inv.state, 'draft')
+        self.assertEqual(self.order.mollie_hold_reason, 'unknown')
+
+    # -------------------------------------------------------------------------
+    # 30. Bug 4a: status charged_back, "", and None -> unknown, payment id saved
+    # -------------------------------------------------------------------------
+    def test_status_charged_back_empty_and_none_unknown_with_payment_id(self):
+        for idx, weird_status in enumerate(('charged_back', '', None), start=1):
+            order = self._create_subscription_order(partner=self.partner, price=40.0)
+            inv = self._create_draft_invoice(order)
+            pid = f'tr_step2_weird_st_{idx}'
+            payload = {'id': pid}
+            if weird_status is not None:
+                payload['status'] = weird_status
+            else:
+                payload['status'] = None
+            resp = self._mock_http_response(201, payload)
+            with patch.object(type(order), '_mollie_api_request', return_value=resp):
+                order._process_auto_invoice(inv)
+
+            self.assertEqual(inv.state, 'draft', f'Failed for status={weird_status!r}')
+            self.assertEqual(inv.mollie_charge_state, 'unknown', f'Failed for status={weird_status!r}')
+            self.assertEqual(inv.mollie_payment_id, pid, f'Payment ID lost for status={weird_status!r}')
+            self.assertEqual(order.mollie_hold_reason, 'unknown', f'Failed for status={weird_status!r}')
+
+    # -------------------------------------------------------------------------
+    # 31. Bug 4b: amount as string (or list) -> unknown, payment id saved
+    # -------------------------------------------------------------------------
+    def test_amount_as_string_marks_unknown_and_saves_payment_id(self):
+        for idx, bad_amount in enumerate(('40.00', ['40.00']), start=1):
+            order = self._create_subscription_order(partner=self.partner, price=40.0)
+            inv = self._create_draft_invoice(order)
+            pid = f'tr_step2_bad_amt_{idx}'
+            resp = self._mock_http_response(201, {
+                'id': pid,
+                'status': 'pending',
+                'amount': bad_amount,
+            })
+            with patch.object(type(order), '_mollie_api_request', return_value=resp):
+                order._process_auto_invoice(inv)
+
+            self.assertEqual(inv.state, 'draft')
+            self.assertEqual(inv.mollie_charge_state, 'unknown')
+            self.assertEqual(inv.mollie_payment_id, pid)
+            self.assertEqual(order.mollie_hold_reason, 'unknown')
+
+    # -------------------------------------------------------------------------
+    # 32. Bug 5: check 2g with a draft as the other invoice -> HOLD blocked (no TypeError)
+    # -------------------------------------------------------------------------
+    def test_check_2g_with_draft_as_other_invoice_holds_blocked(self):
+        today = fields.Date.today()
+        other_draft = self._create_draft_invoice(self.order)
+        # Ensure other_draft has name=False (reproduces the exact draft TypeError)
+        other_draft.sudo().write({'name': False, 'mollie_payment_id': 'tr_step2_other_draft_001'})
+        self.assertEqual(other_draft.state, 'draft')
+
+        self.order.sudo().write({
+            'last_payment_id': 'tr_step2_other_draft_001',
+            'mollie_last_payment_status': 'pending',
+            'mollie_last_charged_date': today,
+        })
+        second_inv = self._create_draft_invoice(self.order)
+        with patch.object(type(self.order), '_mollie_api_request') as mock_api:
+            self.order._process_auto_invoice(second_inv)
+
+        mock_api.assert_not_called()
+        self.assertEqual(second_inv.state, 'draft')
+        self.assertEqual(self.order.mollie_hold_reason, 'blocked')
+        self.assertIn('second renewal on the same day', (self.order.mollie_hold_note or '').lower())
+        self.assertIn(f'Draft #{other_draft.id}', self.order.mollie_hold_note or '')

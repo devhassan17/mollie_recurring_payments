@@ -3,6 +3,7 @@ import datetime
 import logging
 import time
 
+from markupsafe import escape
 import requests
 from odoo import api, fields, models
 
@@ -256,8 +257,8 @@ class ResPartner(models.Model):
                 for order in candidate_orders:
                     summary = f"Mollie Mandate Without Recurring Scope: {order.name}"
                     note = (
-                        f"<p>Partner <b>{self.name}</b> does not have a Mollie mandate with "
-                        f"<code>customer-not-present</code> scope for subscription <b>{order.name}</b> "
+                        f"<p>Partner <b>{escape(self.name or '')}</b> does not have a Mollie mandate with "
+                        f"<code>customer-not-present</code> scope for subscription <b>{escape(order.name or '')}</b> "
                         f"(mandate status is <b>no_recurring_scope</b>).</p>"
                         f"<p>Automatic Mollie recurring charges will not run for this subscription. "
                         f"Please review the mandate or mark the subscription as exempt if paid another way.</p>"
