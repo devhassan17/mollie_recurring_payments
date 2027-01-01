@@ -32,6 +32,12 @@ class AccountMove(models.Model):
         readonly=True,
         help="Timestamp when the latest Mollie charge attempt started.",
     )
+    mollie_charge_customer_id = fields.Char(
+        string="Mollie Charged Customer ID",
+        copy=False,
+        readonly=True,
+        help="Mollie customer ID (cst_...) charged for this renewal invoice.",
+    )
     mollie_charge_state = fields.Selection(
         [
             ("started", "Started"),
@@ -52,6 +58,13 @@ class AccountMove(models.Model):
         copy=False,
         readonly=True,
         help="True when this draft invoice was created automatically by the new Mollie renewal flow.",
+    )
+    mollie_recovery_checked_at = fields.Datetime(
+        string="Mollie Recovery Checked At",
+        index=True,
+        copy=False,
+        readonly=True,
+        help="Last time Step 3 recovery inspected this invoice (used to rotate batches without starvation).",
     )
 
     mollie_last_payment_status = fields.Char(

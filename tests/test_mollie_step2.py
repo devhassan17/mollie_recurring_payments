@@ -290,12 +290,14 @@ class TestMollieStep2(TransactionCase):
             super_called['count'] += 1
             return True
 
-        with patch.object(type(self.order), '_mollie_api_request') as mock_api, \
+        with patch.object(type(self.order), '_mollie_recover_renewals', return_value=True) as mock_recover, \
+             patch.object(type(self.order), '_mollie_api_request') as mock_api, \
              patch.object(parent_cls, '_cron_recurring_create_invoice', _fake_super_cron, create=True):
             res = self.env['sale.order']._cron_recurring_create_invoice()
 
         self.assertTrue(res)
         self.assertEqual(super_called['count'], 1)
+        mock_recover.assert_called_once()
         mock_api.assert_not_called()
 
     # -------------------------------------------------------------------------
@@ -579,32 +581,8 @@ class TestMollieStep2(TransactionCase):
     # 10. No journal / no Mollie method line on provider -> HOLD settings, no POST
     # -------------------------------------------------------------------------
     def test_no_journal_or_method_line_holds_settings_no_post(self):
-        # 10a. No journal on provider (clear via SQL on a fresh provider and invalidate cache)
-        no_journal_provider = self.env['payment.provider'].create({
-            'name': 'Step2 No Journal Provider',
-            'code': 'mollie',
-            'state': 'test',
-            'company_id': self.company.id,
-            'journal_id': self.mollie_journal.id,
-            'mollie_api_key': 'test_step2_mock_key',
-        })
-        self.env.cr.execute(
-            "UPDATE payment_provider SET journal_id = NULL WHERE id = %s",
-            (no_journal_provider.id,),
-        )
-        self.env.invalidate_all()
-        self.assertFalse(no_journal_provider.journal_id)
-
-        inv1 = self._create_draft_invoice(self.order)
-        with patch.object(type(self.order), '_get_mollie_provider', return_value=no_journal_provider), \
-             patch.object(type(self.order), '_mollie_api_request') as mock_api:
-            self.order._process_auto_invoice(inv1)
-        mock_api.assert_not_called()
-        self.assertEqual(inv1.state, 'draft')
-        self.assertEqual(self.order.mollie_hold_reason, 'settings')
-
-        # 10b. Journal present, but no inbound payment method line linked to Mollie provider
-        # Delete the line via SQL (Odoo forbids deleting an active provider's method line via ORM)
+        # payment.provider.journal_id is computed from account.payment.method.line in Odoo 18.
+        # Deleting the method line via SQL clears both the method line and journal_id.
         empty_journal = self.env['account.journal'].create({
             'name': 'Step2 Empty Bank',
             'type': 'bank',
@@ -621,18 +599,18 @@ class TestMollieStep2(TransactionCase):
             'mollie_api_key': 'test_step2_mock_key',
         })
         self.env.cr.execute(
-            "DELETE FROM account_payment_method_line WHERE journal_id = %s AND payment_provider_id = %s",
-            (empty_journal.id, no_method_provider.id),
+            "DELETE FROM account_payment_method_line WHERE payment_provider_id = %s",
+            (no_method_provider.id,),
         )
         self.env.invalidate_all()
+        self.assertFalse(no_method_provider.journal_id)
 
-        self.order._mollie_clear_hold_fields()
-        inv2 = self._create_draft_invoice(self.order)
+        inv = self._create_draft_invoice(self.order)
         with patch.object(type(self.order), '_get_mollie_provider', return_value=no_method_provider), \
              patch.object(type(self.order), '_mollie_api_request') as mock_api:
-            self.order._process_auto_invoice(inv2)
+            self.order._process_auto_invoice(inv)
         mock_api.assert_not_called()
-        self.assertEqual(inv2.state, 'draft')
+        self.assertEqual(inv.state, 'draft')
         self.assertEqual(self.order.mollie_hold_reason, 'settings')
 
     # -------------------------------------------------------------------------
