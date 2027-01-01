@@ -66,6 +66,13 @@ class AccountMove(models.Model):
         readonly=True,
         help="Last time Step 3 recovery inspected this invoice (used to rotate batches without starvation).",
     )
+    mollie_unresolved_alerted = fields.Boolean(
+        string="Mollie Unresolved 24h Alerted",
+        default=False,
+        copy=False,
+        readonly=True,
+        help="Set to True once the 24-hour unresolved Finance activity has been created for the current charge_ref.",
+    )
 
     mollie_last_payment_status = fields.Char(
         string="Mollie Last Payment Status",

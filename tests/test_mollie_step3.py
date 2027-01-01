@@ -259,9 +259,9 @@ class TestMollieStep3(TransactionCase):
         return resp
 
     # -------------------------------------------------------------------------
-    # 1. Switch OFF: recovery does nothing
+    # 1. Switch OFF: Pass 3 does NOT run on left-behind drafts (never initiates new charge)
     # -------------------------------------------------------------------------
-    def test_switch_off_recovery_does_nothing(self):
+    def test_switch_off_does_not_charge_left_behind_drafts(self):
         self.env['ir.config_parameter'].sudo().set_param(
             'mollie_recurring_payments.new_renewal_flow', 'False'
         )
@@ -269,17 +269,14 @@ class TestMollieStep3(TransactionCase):
         inv = self._create_draft_invoice(
             self.order,
             create_dt=old_dt,
-            mollie_charge_state='accepted',
-            mollie_payment_id='tr_step3_switchoff',
-            mollie_charge_started_at=old_dt,
-            mollie_charge_attempt=1,
-            mollie_charge_ref='switchoff-1',
+            renewal_draft=True,
+            mollie_charge_state=False,
         )
         with patch.object(type(self.order), '_mollie_api_request') as mock_api:
-            res = self.env['sale.order']._mollie_recover_renewals()
-        self.assertFalse(res)
+            self.env['sale.order']._mollie_recover_renewals()
         mock_api.assert_not_called()
         self.assertEqual(inv.state, 'draft')
+        self.assertFalse(inv.mollie_charge_state)
 
     # -------------------------------------------------------------------------
     # 2. Accepted draft charged yesterday -> posted with Monta context & yesterday date
@@ -555,7 +552,7 @@ class TestMollieStep3(TransactionCase):
             self.assertEqual(order.mollie_last_payment_status, 'open')
             self.assertFalse(order.mollie_last_payment_paid)
 
-            # 7b. Webhook controller path -> returns 'ok' (HTTP 200), nothing written/posted
+            # 7b. Webhook controller path -> returns HTTP 200 with body b"ok", nothing written/posted
             controller = MollieRecurringController()
             fake_req = MagicMock()
             fake_req.env = self.env
@@ -564,7 +561,11 @@ class TestMollieStep3(TransactionCase):
                  patch('odoo.addons.mollie_recurring_payments.controllers.main.requests.get', return_value=mock_get_resp):
                 webhook_res = controller.handle_subscription_webhook(id=pid)
 
-            self.assertEqual(webhook_res, 'ok')
+            if hasattr(webhook_res, 'status_code'):
+                self.assertEqual(webhook_res.status_code, 200)
+                self.assertEqual(webhook_res.get_data(), b'ok')
+            else:
+                self.assertEqual(webhook_res, 'ok')
             self.assertEqual(inv.state, 'draft')
             self.assertEqual(order.mollie_last_payment_status, 'open')
             self.assertFalse(order.mollie_last_payment_paid)
@@ -711,6 +712,10 @@ class TestMollieStep3(TransactionCase):
             mollie_payment_id='tr_step3_p4_recent',
         )
         inv_recent.action_post()
+        tx_recent = self.order._mollie_find_or_create_transaction(
+            'tr_step3_p4_recent', 40.0, invoice=inv_recent, mollie_method_code='directdebit',
+        )
+        tx_recent._set_pending()
         self.order.sudo().write({
             'payment_exception': True,
             'next_invoice_date': future_date,
@@ -726,6 +731,10 @@ class TestMollieStep3(TransactionCase):
             mollie_payment_id='tr_step3_p4_old',
         )
         inv_old.action_post()
+        tx_old = order_old._mollie_find_or_create_transaction(
+            'tr_step3_p4_old', 40.0, invoice=inv_old, mollie_method_code='directdebit',
+        )
+        tx_old._set_pending()
         order_old.sudo().write({
             'payment_exception': True,
             'next_invoice_date': future_date,
@@ -740,7 +749,9 @@ class TestMollieStep3(TransactionCase):
             'mollie_hold_reason': False,
         })
 
-        self.env['sale.order']._mollie_recover_renewals()
+        with patch.object(type(self.order), '_mollie_api_request') as mock_api:
+            self.env['sale.order']._mollie_recover_renewals()
+        mock_api.assert_not_called()
 
         self.order.invalidate_recordset(['payment_exception'])
         order_old.invalidate_recordset(['payment_exception'])
@@ -901,4 +912,446 @@ class TestMollieStep3(TransactionCase):
         self.assertEqual(inv.state, 'posted')
         self.assertEqual(inv.mollie_charge_state, 'accepted')
         self.assertFalse(self.order.mollie_hold_reason)
+
+    # -------------------------------------------------------------------------
+    # 16. Bug 1: Incomplete list / error payload / payments null / broken item / untrusted next host -> wait
+    # -------------------------------------------------------------------------
+    def test_lookup_incomplete_list_broken_item_and_untrusted_next_host_wait(self):
+        old_dt = fields.Datetime.now() - datetime.timedelta(hours=3)
+        bad_payloads = [
+            {},
+            {'status': 500},
+            {'_embedded': {'payments': None}},
+            {'_embedded': {'payments': ['not-an-object']}},
+            {'_embedded': {'payments': [{'id': 'tr_no_created', 'status': 'paid'}]}},
+            {
+                '_embedded': {'payments': []},
+                '_links': {'next': {'href': 'https://evil.example.test/v2/customers/cst_step3_001/payments'}},
+            },
+        ]
+        for idx, payload in enumerate(bad_payloads, start=1):
+            order = self._create_subscription_order()
+            inv = self._create_draft_invoice(
+                order,
+                create_dt=old_dt,
+                mollie_charge_state='started',
+                mollie_charge_started_at=old_dt,
+                mollie_charge_customer_id='cst_step3_001',
+                mollie_charge_attempt=1,
+                mollie_charge_ref=f'badlist-{idx}',
+            )
+            called_urls = []
+
+            def _fake_api(order_self, method, url, **kwargs):
+                self.assertEqual(method, 'GET', f'Must never POST for bad payload #{idx}')
+                called_urls.append(url)
+                return self._mock_http_response(200, payload)
+
+            with patch.object(type(order), '_mollie_api_request', _fake_api):
+                self.env['sale.order']._mollie_recover_renewals()
+
+            self.assertEqual(inv.state, 'draft', f'Payload #{idx} must stay draft')
+            self.assertEqual(inv.mollie_charge_state, 'started', f'Payload #{idx} must stay started (not reset)')
+            self.assertFalse(any('evil.example.test' in u for u in called_urls), 'Must never call untrusted host')
+            # Clean up charge state so next iteration doesn't re-process previous test draft
+            inv.sudo().write({'mollie_charge_state': False, 'mollie_renewal_draft': False})
+
+    # -------------------------------------------------------------------------
+    # 17. Bug 2: Switch OFF with started/unknown/accepted -> old loop no POST, recovery finishes with Monta
+    # -------------------------------------------------------------------------
+    def test_switch_off_with_started_unknown_accepted_skips_old_loop_and_recovers(self):
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.new_renewal_flow', 'False'
+        )
+        old_dt = (fields.Datetime.now() - datetime.timedelta(hours=1)).replace(microsecond=0)
+        today = fields.Date.today()
+
+        o_started = self._create_subscription_order()
+        inv_started = self._create_draft_invoice(
+            o_started, create_dt=old_dt,
+            mollie_charge_state='started', mollie_charge_started_at=old_dt,
+            mollie_charge_customer_id='cst_step3_001', mollie_charge_attempt=1, mollie_charge_ref='off-st-1',
+        )
+        o_unknown = self._create_subscription_order()
+        inv_unknown = self._create_draft_invoice(
+            o_unknown, create_dt=old_dt,
+            mollie_charge_state='unknown', mollie_charge_started_at=old_dt,
+            mollie_payment_id='tr_step3_off_unk', mollie_charge_attempt=1, mollie_charge_ref='off-unk-1',
+        )
+        o_accepted = self._create_subscription_order()
+        inv_accepted = self._create_draft_invoice(
+            o_accepted, create_dt=old_dt,
+            mollie_charge_state='accepted', mollie_charge_started_at=old_dt,
+            mollie_payment_id='tr_step3_off_acc', mollie_charge_attempt=1, mollie_charge_ref='off-acc-1',
+        )
+        all_orders = o_started | o_unknown | o_accepted
+
+        # 17a. Legacy _cron_recurring_create_invoice skips all 3 orders (ZERO POSTs)
+        from odoo.addons.mollie_recurring_payments.models.sale_order import SaleOrder as MollieSaleOrder
+        mro = type(o_started).__mro__
+        mollie_idx = mro.index(MollieSaleOrder)
+        parent_cls = next(
+            (cls for cls in mro[mollie_idx + 1:] if '_cron_recurring_create_invoice' in cls.__dict__),
+            mro[mollie_idx + 1],
+        )
+        with patch.object(type(o_started), '_mollie_api_request') as mock_post, \
+             patch.object(type(o_started), '_mollie_subscription_base_domain', return_value=[('id', 'in', all_orders.ids)]), \
+             patch.object(parent_cls, '_cron_recurring_create_invoice', return_value=True, create=True):
+            self.env['sale.order']._cron_recurring_create_invoice()
+        mock_post.assert_not_called()
+
+        # 17b. Recovery STILL finishes all 3 drafts with Monta context even while switch is OFF!
+        now_iso = fields.Datetime.now().strftime('%Y-%m-%dT%H:%M:%S+00:00')
+        monta_flags = {}
+        orig_action_post = type(inv_started).action_post
+
+        def _spy_post(move_self, *args, **kwargs):
+            for m in move_self:
+                if m.id in (inv_started.id, inv_unknown.id, inv_accepted.id):
+                    monta_flags[m.id] = bool(move_self.env.context.get('monta_renewal_run'))
+            return orig_action_post(move_self, *args, **kwargs)
+
+        def _fake_recovery_get(order_self, method, url, **kwargs):
+            self.assertEqual(method, 'GET', 'Recovery must never POST when switch is OFF')
+            if 'tr_step3_off_acc' in url:
+                return self._mock_http_response(200, {
+                    'id': 'tr_step3_off_acc', 'status': 'pending', 'method': 'directdebit',
+                    'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+                    'metadata': {'invoice_id': inv_accepted.id},
+                })
+            if 'tr_step3_off_unk' in url:
+                return self._mock_http_response(200, {
+                    'id': 'tr_step3_off_unk', 'status': 'pending', 'method': 'directdebit',
+                    'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+                    'metadata': {'invoice_id': inv_unknown.id},
+                })
+            return self._mock_http_response(200, {
+                '_embedded': {'payments': [{
+                    'id': 'tr_step3_off_st', 'status': 'pending', 'method': 'directdebit',
+                    'createdAt': now_iso,
+                    'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+                    'metadata': {'charge_ref': 'off-st-1', 'invoice_id': inv_started.id},
+                }]},
+                '_links': {},
+            })
+
+        with patch.object(type(o_started), '_mollie_api_request', _fake_recovery_get), \
+             patch.object(type(inv_started), 'action_post', _spy_post):
+            self.env['sale.order']._mollie_recover_renewals()
+
+        for inv in (inv_started, inv_unknown, inv_accepted):
+            self.assertEqual(inv.state, 'posted')
+            self.assertTrue(monta_flags.get(inv.id), f'Expected monta_renewal_run=True for invoice {inv.id}')
+
+    # -------------------------------------------------------------------------
+    # 18. Bug 2b: Switch OFF and surely not found -> HOLD blocked, no POST
+    # -------------------------------------------------------------------------
+    def test_switch_off_surely_not_found_holds_blocked_no_post(self):
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.new_renewal_flow', 'False'
+        )
+        old_dt = fields.Datetime.now() - datetime.timedelta(hours=3)
+        inv = self._create_draft_invoice(
+            self.order, create_dt=old_dt, renewal_draft=True,
+            mollie_charge_state='started', mollie_charge_started_at=old_dt,
+            mollie_charge_customer_id='cst_step3_001', mollie_charge_attempt=1, mollie_charge_ref='off-nf-1',
+        )
+        empty_resp = self._mock_http_response(200, {'_embedded': {'payments': []}, '_links': {}})
+
+        def _fake_api(order_self, method, url, **kwargs):
+            self.assertEqual(method, 'GET', 'Switch OFF must NEVER send a POST')
+            return empty_resp
+
+        with patch.object(type(self.order), '_mollie_api_request', _fake_api):
+            self.env['sale.order']._mollie_recover_renewals()
+
+        self.assertEqual(inv.state, 'draft')
+        self.assertEqual(self.order.mollie_hold_reason, 'blocked')
+
+    # -------------------------------------------------------------------------
+    # 19. Bug 2: Switch OFF and no invoices of the new flow -> old flow works unchanged
+    # -------------------------------------------------------------------------
+    def test_switch_off_no_new_flow_invoices_old_flow_unchanged(self):
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.new_renewal_flow', 'False'
+        )
+        today = fields.Date.today()
+        mock_post_resp = self._mock_http_response(201, {
+            'id': 'tr_step3_legacy_ok',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        created_inv = {}
+
+        def _fake_super_cron(model_self):
+            inv = self.env['account.move'].create({
+                'move_type': 'out_invoice',
+                'partner_id': self.partner.id,
+                'company_id': self.company.id,
+                'invoice_line_ids': [(0, 0, {
+                    'product_id': self.product.id,
+                    'name': 'Legacy Renewal',
+                    'quantity': 1.0,
+                    'price_unit': 40.0,
+                    'account_id': self.income_account.id,
+                    'sale_line_ids': [(4, self.order.order_line[:1].id)],
+                })],
+            })
+            inv.action_post()
+            created_inv['inv'] = inv
+            return True
+
+        from odoo.addons.mollie_recurring_payments.models.sale_order import SaleOrder as MollieSaleOrder
+        mro = type(self.order).__mro__
+        mollie_idx = mro.index(MollieSaleOrder)
+        parent_cls = next(
+            (cls for cls in mro[mollie_idx + 1:] if '_cron_recurring_create_invoice' in cls.__dict__),
+            mro[mollie_idx + 1],
+        )
+
+        with patch.object(type(self.order), '_mollie_api_request', return_value=mock_post_resp) as mock_api, \
+             patch.object(parent_cls, '_cron_recurring_create_invoice', _fake_super_cron, create=True), \
+             patch.object(type(self.order), '_mollie_subscription_base_domain', return_value=[('id', '=', self.order.id)]):
+            self.env['sale.order']._cron_recurring_create_invoice()
+
+        mock_api.assert_called_once()
+        self.assertEqual(self.order.last_payment_id, 'tr_step3_legacy_ok')
+        self.assertEqual(self.order.mollie_last_charged_date, today)
+        self.assertEqual(created_inv['inv'].mollie_payment_id, 'tr_step3_legacy_ok')
+
+    # -------------------------------------------------------------------------
+    # 20. Bug 3: Pass 5 books paid posted invoice once; 2nd run does nothing; pending SEPA excluded
+    # -------------------------------------------------------------------------
+    def test_pass_5_paid_posted_handler_failed_books_once_and_second_run_does_nothing(self):
+        old_dt = fields.Datetime.now() - datetime.timedelta(minutes=30)
+
+        # Posted accepted invoice whose paid handler failed (no tx, invoice still not_paid)
+        inv_paid = self._create_draft_invoice(
+            self.order, create_dt=old_dt,
+            mollie_charge_state='accepted',
+            mollie_charge_started_at=old_dt,
+            mollie_payment_id='tr_step3_p5_paid_001',
+            mollie_charge_attempt=1,
+            mollie_charge_ref='p5-paid-1',
+        )
+        inv_paid.action_post()
+        self.order.sudo().write({
+            'last_payment_id': 'tr_step3_p5_paid_001',
+            'mollie_last_payment_status': 'paid',
+            'mollie_last_payment_paid': True,
+        })
+        self.assertEqual(inv_paid.payment_state, 'not_paid')
+
+        # Normal pending SEPA posted invoice WITH a pending tx -> must NOT be polled by Pass 5!
+        order_sepa = self._create_subscription_order()
+        inv_sepa = self._create_draft_invoice(
+            order_sepa, create_dt=old_dt,
+            mollie_charge_state='accepted',
+            mollie_charge_started_at=old_dt,
+            mollie_payment_id='tr_step3_p5_sepa_pending',
+            mollie_charge_attempt=1,
+            mollie_charge_ref='p5-sepa-1',
+        )
+        inv_sepa.action_post()
+        order_sepa.sudo().write({
+            'last_payment_id': 'tr_step3_p5_sepa_pending',
+            'mollie_last_payment_status': 'pending',
+            'mollie_last_payment_paid': False,
+        })
+        tx_sepa = order_sepa._mollie_find_or_create_transaction(
+            'tr_step3_p5_sepa_pending', 40.0, invoice=inv_sepa, mollie_method_code='directdebit',
+        )
+        tx_sepa._set_pending()
+
+        get_paid_resp = self._mock_http_response(200, {
+            'id': 'tr_step3_p5_paid_001',
+            'status': 'paid',
+            'method': 'creditcard',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+
+        # Run 1: Pass 5 books payment for inv_paid, ignores inv_sepa
+        with patch.object(type(self.order), '_mollie_api_request', return_value=get_paid_resp) as mock_api_1:
+            self.env['sale.order']._mollie_recover_renewals()
+
+        mock_api_1.assert_called_once()
+        self.assertIn('tr_step3_p5_paid_001', mock_api_1.call_args.kwargs['url'])
+        inv_paid.invalidate_recordset(['payment_state'])
+        self.assertIn(inv_paid.payment_state, ('in_payment', 'paid'))
+        payments = self.env['account.payment'].sudo().search([('mollie_payment_id', '=', 'tr_step3_p5_paid_001')])
+        self.assertEqual(len(payments), 1)
+
+        # Run 2: Pass 5 does nothing (zero API calls, still 1 payment)
+        with patch.object(type(self.order), '_mollie_api_request') as mock_api_2:
+            self.env['sale.order']._mollie_recover_renewals()
+
+        mock_api_2.assert_not_called()
+        payments_after = self.env['account.payment'].sudo().search([('mollie_payment_id', '=', 'tr_step3_p5_paid_001')])
+        self.assertEqual(len(payments_after), 1)
+
+    # -------------------------------------------------------------------------
+    # 21. Bug 4: Same HOLD in 5 runs -> 1 note, 1 activity, mollie_hold_since unchanged;
+    #            24h alert never recreates after Finance marks it done
+    # -------------------------------------------------------------------------
+    def test_same_hold_five_runs_dedup_and_unresolved_alerted_flag(self):
+        dt_25h = fields.Datetime.now() - datetime.timedelta(hours=25)
+        inv = self._create_draft_invoice(
+            self.order, create_dt=dt_25h,
+            mollie_charge_state='unknown',
+            mollie_payment_id='tr_step3_dedup_001',
+            mollie_charge_started_at=dt_25h,
+            mollie_charge_attempt=1,
+            mollie_charge_ref='dedup-1',
+        )
+        mismatch_resp = self._mock_http_response(200, {
+            'id': 'tr_step3_dedup_001',
+            'status': 'paid',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '99.00'},
+            'metadata': {'invoice_id': inv.id},
+        })
+
+        # Run 1: creates hold note, hold activity, and 24h unresolved activity
+        with patch.object(type(self.order), '_mollie_api_request', return_value=mismatch_resp):
+            self.env['sale.order']._mollie_recover_renewals()
+
+        first_hold_since = self.order.mollie_hold_since
+        self.assertTrue(first_hold_since)
+        self.assertTrue(inv.mollie_unresolved_alerted)
+
+        # Mark 24h activity as done by Finance -> must NOT be recreated on subsequent runs
+        act_24h = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', inv.id),
+            ('summary', '=', 'Mollie Renewal Unresolved >24h: dedup-1'),
+        ])
+        self.assertEqual(len(act_24h), 1)
+        act_24h.action_done()
+
+        # Run 4 more times (even resetting mollie_recovery_checked_at to force re-evaluation)
+        for _ in range(4):
+            inv.sudo().write({'mollie_recovery_checked_at': False})
+            with patch.object(type(self.order), '_mollie_api_request', return_value=mismatch_resp):
+                self.env['sale.order']._mollie_recover_renewals()
+
+        self.order.invalidate_recordset()
+        self.assertEqual(self.order.mollie_hold_since, first_hold_since)
+        hold_notes = self.order.message_ids.filtered(
+            lambda m: 'Mollie renewal placed on hold (unknown)' in str(m.body or '')
+        )
+        self.assertEqual(len(hold_notes), 1)
+        hold_acts = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', self.order.id),
+            ('summary', '=', f'Mollie Renewal Hold (unknown): {self.order.name}'),
+        ])
+        self.assertEqual(len(hold_acts), 1)
+        act_24h_after = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', inv.id),
+            ('summary', '=', 'Mollie Renewal Unresolved >24h: dedup-1'),
+        ])
+        self.assertEqual(len(act_24h_after), 0)
+
+    # -------------------------------------------------------------------------
+    # 22. Bug 5: Batch limit 2 with 4 held/unrelated orders still handles order 5 (Pass 3 & Pass 4)
+    # -------------------------------------------------------------------------
+    def test_batch_limit_2_with_4_held_orders_handles_order_5_pass3_and_pass4(self):
+        old_dt = fields.Datetime.now() - datetime.timedelta(minutes=30)
+        future_date = fields.Date.today() + datetime.timedelta(days=30)
+
+        # Pass 3 setup: 4 held orders with left-behind drafts + 5th unheld order with left-behind draft
+        for _ in range(4):
+            held_order = self._create_subscription_order()
+            held_order.sudo().write({'mollie_hold_reason': 'refused', 'mollie_hold_note': 'Previously refused'})
+            self._create_draft_invoice(held_order, create_dt=old_dt, renewal_draft=True)
+
+        order5_p3 = self._create_subscription_order()
+        inv5_p3 = self._create_draft_invoice(order5_p3, create_dt=old_dt, renewal_draft=True)
+
+        # Pass 4 setup: 4 unrelated orders with payment_exception=True + 5th order with recent posted accepted invoice
+        if 'payment_exception' in self.order._fields and 'next_invoice_date' in self.order._fields:
+            for _ in range(4):
+                unrel = self._create_subscription_order()
+                unrel.sudo().write({'payment_exception': True, 'next_invoice_date': future_date})
+
+            order5_p4 = self._create_subscription_order()
+            inv5_p4 = self._create_draft_invoice(
+                order5_p4,
+                mollie_charge_state='accepted',
+                mollie_charge_started_at=fields.Datetime.now() - datetime.timedelta(hours=1),
+                mollie_payment_id='tr_step3_b5_p4_005',
+            )
+            inv5_p4.action_post()
+            tx5_p4 = order5_p4._mollie_find_or_create_transaction(
+                'tr_step3_b5_p4_005', 40.0, invoice=inv5_p4, mollie_method_code='directdebit',
+            )
+            tx5_p4._set_pending()
+            order5_p4.sudo().write({'payment_exception': True, 'next_invoice_date': future_date})
+
+        post_resp = self._mock_http_response(201, {
+            'id': 'tr_step3_b5_p3_005',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+
+        with patch('odoo.addons.mollie_recurring_payments.models.sale_order.MOLLIE_RECOVERY_BATCH_LIMIT', 2), \
+             patch.object(type(self.order), '_mollie_api_request', return_value=post_resp) as mock_api:
+            self.env['sale.order']._mollie_recover_renewals()
+
+        mock_api.assert_called_once()
+        self.assertEqual(inv5_p3.state, 'posted')
+        if 'payment_exception' in self.order._fields and 'next_invoice_date' in self.order._fields:
+            order5_p4.invalidate_recordset(['payment_exception'])
+            self.assertFalse(order5_p4.payment_exception)
+
+    # -------------------------------------------------------------------------
+    # 23. ALSO: Open Finance activities are automatically closed after recovery finishes invoice
+    # -------------------------------------------------------------------------
+    def test_open_finance_activities_closed_after_recovery(self):
+        old_dt = fields.Datetime.now() - datetime.timedelta(hours=1)
+        inv = self._create_draft_invoice(
+            self.order, create_dt=old_dt,
+            mollie_charge_state='accepted',
+            mollie_payment_id='tr_step3_closeact_001',
+            mollie_charge_started_at=old_dt,
+            mollie_charge_attempt=1,
+            mollie_charge_ref='closeact-1',
+        )
+        # Seed open activities matching all 3 prefixes
+        self.order._mollie_schedule_finance_activity(
+            self.order, f'Mollie Renewal Hold (unknown): {self.order.name}', '<p>Hold</p>',
+        )
+        self.order._mollie_schedule_finance_activity(
+            inv, f'Mollie Recovery Posting Failed: Invoice #{inv.id}', '<p>Post failed</p>',
+        )
+        self.order._mollie_schedule_finance_activity(
+            inv, 'Mollie Renewal Unresolved >24h: closeact-1', '<p>Unresolved</p>',
+        )
+
+        get_resp = self._mock_http_response(200, {
+            'id': 'tr_step3_closeact_001',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+            'metadata': {'invoice_id': inv.id},
+        })
+        with patch.object(type(self.order), '_mollie_api_request', return_value=get_resp):
+            self.env['sale.order']._mollie_recover_renewals()
+
+        self.assertEqual(inv.state, 'posted')
+        remaining_order_acts = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'sale.order'),
+            ('res_id', '=', self.order.id),
+            ('summary', '=like', 'Mollie %'),
+        ])
+        remaining_inv_acts = self.env['mail.activity'].sudo().search([
+            ('res_model', '=', 'account.move'),
+            ('res_id', '=', inv.id),
+            ('summary', '=like', 'Mollie %'),
+        ])
+        self.assertEqual(len(remaining_order_acts), 0)
+        self.assertEqual(len(remaining_inv_acts), 0)
+
 

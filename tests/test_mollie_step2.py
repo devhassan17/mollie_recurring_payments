@@ -603,7 +603,11 @@ class TestMollieStep2(TransactionCase):
             (no_method_provider.id,),
         )
         self.env.invalidate_all()
-        self.assertFalse(no_method_provider.journal_id)
+        self.assertFalse(
+            empty_journal.inbound_payment_method_line_ids.filtered(
+                lambda l: l.payment_provider_id == no_method_provider
+            )
+        )
 
         inv = self._create_draft_invoice(self.order)
         with patch.object(type(self.order), '_get_mollie_provider', return_value=no_method_provider), \

@@ -9,6 +9,7 @@ import requests
 import logging
 import time
 import datetime
+from urllib.parse import urlsplit
 from dateutil import parser as date_parser
 
 _logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ MOLLIE_RECOVERY_NOT_FOUND_HOURS = 2
 MOLLIE_RECOVERY_UNRESOLVED_ALERT_HOURS = 24
 MOLLIE_RECOVERY_MAX_DRAFT_AGE_DAYS = 3
 MOLLIE_RECOVERY_POSTED_EXC_WINDOW_HOURS = 48
+MOLLIE_RECOVERY_UNKNOWN_RECHECK_HOURS = 1
+MOLLIE_RECOVERY_PASS5_WINDOW_DAYS = 60
 MOLLIE_CHARGEBACK_WINDOW_DAYS = 60
 MOLLIE_PAID_RECHECK_HOURS = 24
 MOLLIE_DEFAULT_RETRY_DAYS = 3
@@ -482,6 +485,19 @@ class SaleOrder(models.Model):
         An error in chatter or activity creation NEVER prevents the HOLD from being saved.
         """
         now = fields.Datetime.now()
+        # Bug 4: if every order already has the exact same reason & note, avoid duplicate
+        # chatter notes, duplicate activities, and overwriting mollie_hold_since.
+        already_same_hold = bool(self) and all(
+            order.mollie_hold_reason == reason and (order.mollie_hold_note or "") == (note or "")
+            for order in self
+        )
+        if already_same_hold:
+            if "payment_exception" in self._fields:
+                missing_exc = self.filtered(lambda o: not o.payment_exception)
+                if missing_exc:
+                    missing_exc.sudo().write({"payment_exception": True})
+            return
+
         hold_vals = {
             "mollie_hold_reason": reason,
             "mollie_hold_note": note,
@@ -1030,7 +1046,22 @@ class SaleOrder(models.Model):
         Invoice-first Mollie recurring renewal charge (behind 'New renewal flow' switch).
         When the switch is OFF, delegates directly to standard Odoo _process_auto_invoice.
         """
-        if not self or not invoice or not self._is_mollie_new_renewal_flow_enabled():
+        if not self or not invoice:
+            return super()._process_auto_invoice(invoice)
+
+        # Bug 2d: Even when the switch is OFF, never blindly post a protected/held/new-flow draft
+        if not self._is_mollie_new_renewal_flow_enabled():
+            if (
+                invoice.mollie_charge_state in ("started", "accepted", "unknown")
+                or invoice.mollie_renewal_draft
+                or any(o.mollie_hold_reason for o in self)
+            ):
+                _logger.warning(
+                    "⏭️ Switch is OFF: refusing to blindly post protected/held renewal draft %s "
+                    "(charge_state=%s, mollie_renewal_draft=%s).",
+                    invoice.id, invoice.mollie_charge_state, invoice.mollie_renewal_draft,
+                )
+                return
             return super()._process_auto_invoice(invoice)
 
         company = invoice.company_id or self[:1].company_id
@@ -1333,6 +1364,7 @@ class SaleOrder(models.Model):
             "mollie_charge_started_at": started_at,
             "mollie_charge_customer_id": charged_customer_id,
             "mollie_charge_state": "started",
+            "mollie_unresolved_alerted": False,
         })
         self.env.flush_all()
         self._mollie_commit_cursor(auto_commit)  # Commit #1
@@ -1663,6 +1695,7 @@ class SaleOrder(models.Model):
 
         res = super(SaleOrder, orders_ctx)._process_auto_invoice(inv_ctx)
         self._mollie_clear_hold_fields(reset_refused_count=True, clear_payment_exception=True)
+        self._mollie_close_open_activities(invoice=invoice)
         self._mollie_commit_cursor(auto_commit)  # Commit #3
 
         # Stage 8c: Paid / pending handler in its own savepoint with try/except, then Commit #4
@@ -1718,18 +1751,54 @@ class SaleOrder(models.Model):
     # -------------------------------------------------------------------------
     # Step 3: Crash & Unknown-Answer Recovery
     # -------------------------------------------------------------------------
-    def _mollie_recovery_company_domain(self):
-        """Return a company_id domain restricting Step 3 recovery to the Mollie scope company(ies)."""
+    def _mollie_close_open_activities(self, invoice=None, feedback="Solved automatically"):
+        """
+        Mark open Mollie renewal Finance activities on `self` (sale.order) and `invoice`
+        (account.move) as done with feedback 'Solved automatically'.
+        Runs inside a savepoint so an error never stops processing.
+        """
+        prefixes = (
+            "Mollie Renewal Hold (",
+            "Mollie Recovery Posting Failed",
+            "Mollie Renewal Unresolved",
+            "Mollie Post-Charge Finalization Failed",
+        )
+        try:
+            with self.env.cr.savepoint():
+                Activity = self.env["mail.activity"].sudo()
+                targets = []
+                if self:
+                    targets.append(("sale.order", self.ids))
+                if invoice:
+                    targets.append(("account.move", invoice.ids))
+                for model_name, rec_ids in targets:
+                    if not rec_ids:
+                        continue
+                    open_acts = Activity.search([
+                        ("res_model", "=", model_name),
+                        ("res_id", "in", rec_ids),
+                    ]).filtered(lambda a: any((a.summary or "").startswith(p) for p in prefixes))
+                    if open_acts:
+                        open_acts.action_feedback(feedback=feedback)
+        except Exception as err:
+            _logger.warning("⚠️ Could not auto-close Mollie Finance activities: %s", err)
+
+    def _mollie_recovery_company_ids(self):
+        """Return list of company IDs in Mollie recurring scope."""
         mollie_company_id = self._get_mollie_recurring_company_id()
         if mollie_company_id:
-            return [("company_id", "=", mollie_company_id)]
-        active_company_ids = self.env["payment.provider"].sudo().search([
+            return [mollie_company_id]
+        return self.env["payment.provider"].sudo().search([
             ("code", "=", "mollie"),
             ("state", "!=", "disabled"),
         ]).mapped("company_id").ids
-        if not active_company_ids:
+
+    def _mollie_recovery_company_domain(self):
+        """Return a company_id domain restricting Step 3 recovery to the Mollie scope company(ies)."""
+        company_ids = self._mollie_recovery_company_ids()
+        if not company_ids:
             return [("id", "=", 0)]
-        return [("company_id", "in", active_company_ids)]
+        return [("company_id", "in", company_ids)]
 
     def _mollie_parse_and_verify_recovered_payment(self, invoice, payment_data):
         """
@@ -1920,28 +1989,49 @@ class SaleOrder(models.Model):
             except Exception as json_err:
                 return ("failed", f"GET customer payments invalid JSON: {json_err}")
 
-            payments = (payload.get("_embedded") or {}).get("payments") or []
+            # Bug 1: 'not_found' is ONLY allowed when _embedded is a dict AND payments is a list on EVERY page.
+            embedded = payload.get("_embedded")
+            if not isinstance(embedded, dict):
+                return ("failed", "GET customer payments missing/invalid _embedded object")
+            payments = embedded.get("payments")
+            if not isinstance(payments, list):
+                return ("failed", "GET customer payments missing/invalid payments list")
+
             for p in payments:
                 if not isinstance(p, dict):
-                    continue
+                    return ("failed", "GET customer payments contained a non-object item")
                 p_meta = p.get("metadata") or {}
                 if isinstance(p_meta, dict) and p_meta.get("charge_ref") == charge_ref:
                     return ("found", p)
 
                 created_str = p.get("createdAt")
-                if created_str:
-                    try:
-                        created_dt = date_parser.isoparse(created_str)
-                        if created_dt.tzinfo is not None:
-                            created_dt = created_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-                        if created_dt < cutoff_dt:
-                            return ("not_found", None)
-                    except Exception:
-                        pass
+                if not isinstance(created_str, str) or not created_str.strip():
+                    return ("failed", "GET customer payments item missing createdAt")
+                try:
+                    created_dt = date_parser.isoparse(created_str)
+                    if created_dt.tzinfo is not None:
+                        created_dt = created_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+                except Exception as dt_err:
+                    return ("failed", f"GET customer payments item invalid createdAt ({created_str!r}): {dt_err}")
 
-            next_url = ((payload.get("_links") or {}).get("next") or {}).get("href")
-            if not next_url:
+                if created_dt < cutoff_dt:
+                    return ("not_found", None)
+
+            links = payload.get("_links")
+            if links is not None and not isinstance(links, dict):
+                return ("failed", "GET customer payments returned invalid _links object")
+            next_obj = (links or {}).get("next")
+            if next_obj is None:
                 return ("not_found", None)
+            if not isinstance(next_obj, dict):
+                return ("failed", f"GET customer payments invalid _links.next object: {next_obj!r}")
+            next_href = next_obj.get("href")
+            if not isinstance(next_href, str) or not next_href.startswith("https://api.mollie.com/"):
+                return ("failed", f"Untrusted or invalid _links.next href: {next_href!r}")
+            parsed_next = urlsplit(next_href)
+            if parsed_next.scheme != "https" or parsed_next.netloc != "api.mollie.com":
+                return ("failed", f"Untrusted _links.next host: {next_href!r}")
+            next_url = next_href
 
         return ("failed", "Reached pagination safety cap before cutoff time")
 
@@ -1996,7 +2086,13 @@ class SaleOrder(models.Model):
             _logger.warning("⚠️ Could not schedule recovery posting-failed activity for invoice %s: %s", invoice.id, act_err)
 
     def _mollie_schedule_unresolved_24h_activity(self, orders, invoice, auto_commit=None):
-        """Schedule ONE idempotent Finance activity when a renewal charge stays unresolved >24 hours."""
+        """
+        Schedule ONE idempotent Finance activity per charge_ref when a renewal charge stays
+        unresolved >24 hours. Persists mollie_unresolved_alerted = True on the invoice so it
+        is never recreated even after Finance marks the activity as done (Bug 4).
+        """
+        if invoice.mollie_unresolved_alerted:
+            return
         inv_label = self._mollie_format_move_label(invoice)
         primary_order = orders[:1]
         company = invoice.company_id or primary_order.company_id
@@ -2011,6 +2107,7 @@ class SaleOrder(models.Model):
         )
 
         def _write_alert():
+            invoice.sudo().write({"mollie_unresolved_alerted": True})
             primary_order.with_company(company)._mollie_schedule_finance_activity(
                 invoice,
                 summary=summary,
@@ -2206,32 +2303,32 @@ class SaleOrder(models.Model):
     @api.model
     def _mollie_recover_renewals(self):
         """
-        Step 3 crash & unknown-answer recovery (only active when 'New renewal flow' switch is ON).
-        Runs 4 bounded passes (at most 50 records per pass, oldest/least-recently-checked first):
-        1. Drafts in state 'accepted' older than 10 minutes: GET payment, then finish or mark refused.
-        2. Drafts in state 'started' or 'unknown' older than 10 minutes: look up at Mollie,
-           finish/refuse if found, release after 2h if surely not found (when mollie_renewal_draft=True
-           and attempts < 3), alert Finance once after 24h unresolved.
-        3. Left-behind drafts (mollie_renewal_draft=True, no charge state, no hold, >10 min old):
-           verify safety limits (<=3 days, next_invoice_date <= today, not charged today, attempts < 3)
-           and process with monta_renewal_run_started_utc = now.
-        4. Posted new-flow invoices where payment_exception is still True (no hold, next_invoice_date > today,
-           mollie_charge_started_at within 48h, newest invoice of the order): clear payment_exception.
+        Step 3 crash & unknown-answer recovery.
+        - Passes 1, 2, 4, and 5 ALWAYS run (even when 'New renewal flow' is OFF) because they
+          only touch records belonging to the new flow; without such records the old flow is unaffected.
+        - Pass 3 (left-behind drafts) ONLY runs when 'New renewal flow' is ON; when OFF, no new
+          charges are ever initiated and 'surely not found' puts the order on HOLD 'blocked'.
+        All passes are bounded to MOLLIE_RECOVERY_BATCH_LIMIT (50) per run.
         """
-        if not self._is_mollie_new_renewal_flow_enabled():
-            return False
-
+        switch_on = self._is_mollie_new_renewal_flow_enabled()
         auto_commit = not bool(config['test_enable'] or config['test_file'])
         now = fields.Datetime.now()
         today = fields.Date.today()
         cutoff_10m = now - datetime.timedelta(minutes=MOLLIE_RECOVERY_MIN_AGE_MINUTES)
+        cutoff_1h = now - datetime.timedelta(hours=MOLLIE_RECOVERY_UNKNOWN_RECHECK_HOURS)
         cutoff_2h = now - datetime.timedelta(hours=MOLLIE_RECOVERY_NOT_FOUND_HOURS)
         cutoff_24h = now - datetime.timedelta(hours=MOLLIE_RECOVERY_UNRESOLVED_ALERT_HOURS)
         cutoff_3d = now - datetime.timedelta(days=MOLLIE_RECOVERY_MAX_DRAFT_AGE_DAYS)
         cutoff_48h = now - datetime.timedelta(hours=MOLLIE_RECOVERY_POSTED_EXC_WINDOW_HOURS)
+        cutoff_60d = now - datetime.timedelta(days=MOLLIE_RECOVERY_PASS5_WINDOW_DAYS)
+
+        company_ids = self._mollie_recovery_company_ids()
+        if not company_ids:
+            return False
 
         AccountMove = self.env["account.move"].sudo()
-        company_domain = self._mollie_recovery_company_domain()
+        company_domain = [("company_id", "in", company_ids)]
+        company_tuple = tuple(company_ids)
 
         # ---------------------------------------------------------------------
         # Pass 1: Draft invoices with mollie_charge_state == 'accepted' (>10 min old)
@@ -2252,6 +2349,7 @@ class SaleOrder(models.Model):
             try:
                 orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
                 if not orders:
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
                     continue
                 payment_id = invoice.mollie_payment_id
                 started_at = invoice.mollie_charge_started_at or invoice.create_date or now
@@ -2296,23 +2394,49 @@ class SaleOrder(models.Model):
 
         # ---------------------------------------------------------------------
         # Pass 2: Draft invoices with mollie_charge_state in ('started', 'unknown') (>10 min old)
+        # Exclude HOLD-unknown drafts with a saved payment_id checked within the last hour (Bug 4).
         # ---------------------------------------------------------------------
-        unresolved_domain = company_domain + [
-            ("state", "=", "draft"),
-            ("mollie_charge_state", "in", ("started", "unknown")),
-            "|",
-                ("mollie_charge_started_at", "<=", cutoff_10m),
-                "&", ("mollie_charge_started_at", "=", False), ("create_date", "<=", cutoff_10m),
-        ]
-        unresolved_drafts = AccountMove.search(
-            unresolved_domain,
-            order="mollie_recovery_checked_at asc nulls first, mollie_charge_started_at asc nulls first, id asc",
-            limit=MOLLIE_RECOVERY_BATCH_LIMIT,
+        self.env.flush_all()
+        self.env.cr.execute(
+            """
+            SELECT m.id
+            FROM account_move m
+            WHERE m.state = 'draft'
+              AND m.mollie_charge_state IN ('started', 'unknown')
+              AND m.company_id IN %s
+              AND (
+                  m.mollie_charge_started_at <= %s
+                  OR (m.mollie_charge_started_at IS NULL AND m.create_date <= %s)
+              )
+              AND NOT (
+                  m.mollie_payment_id IS NOT NULL
+                  AND m.mollie_recovery_checked_at IS NOT NULL
+                  AND m.mollie_recovery_checked_at > %s
+                  AND EXISTS (
+                      SELECT 1
+                      FROM account_move_line aml
+                      JOIN sale_order_line_invoice_rel rel ON rel.invoice_line_id = aml.id
+                      JOIN sale_order_line sol ON sol.id = rel.order_line_id
+                      JOIN sale_order so ON so.id = sol.order_id
+                      WHERE aml.move_id = m.id
+                        AND so.mollie_hold_reason = 'unknown'
+                  )
+              )
+            ORDER BY m.mollie_recovery_checked_at ASC NULLS FIRST,
+                     m.mollie_charge_started_at ASC NULLS FIRST,
+                     m.id ASC
+            LIMIT %s
+            """,
+            (company_tuple, cutoff_10m, cutoff_10m, cutoff_1h, MOLLIE_RECOVERY_BATCH_LIMIT),
         )
+        unresolved_ids = [r[0] for r in self.env.cr.fetchall()]
+        unresolved_drafts = AccountMove.browse(unresolved_ids)
+
         for invoice in unresolved_drafts:
             try:
                 orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
                 if not orders:
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
                     continue
 
                 # Pre-read everything before external HTTP call (no lock held during HTTP)
@@ -2377,7 +2501,28 @@ class SaleOrder(models.Model):
                         continue
 
                     db_attempt = move_row[3] or 0
-                    if not invoice.mollie_renewal_draft:
+                    if not switch_on:
+                        # Bug 2b: Switch OFF -> never release for a new charge; HOLD blocked for Finance
+                        def _hold_switch_off_not_found():
+                            invoice.sudo().write({
+                                "mollie_charge_state": False,
+                                "mollie_payment_id": False,
+                                "mollie_charge_ref": False,
+                                "mollie_charge_started_at": False,
+                                "mollie_charge_customer_id": False,
+                                "mollie_recovery_checked_at": now,
+                            })
+                            orders._mollie_put_on_hold(
+                                invoice,
+                                "blocked",
+                                f"Charge {charge_ref or 'N/A'} was not found at Mollie after 2 hours while New renewal flow is OFF; Finance review required.",
+                                retry_date=False,
+                            )
+
+                        self._mollie_save_post_charge_result(
+                            _hold_switch_off_not_found, auto_commit=auto_commit, charge_ref=charge_ref,
+                        )
+                    elif not invoice.mollie_renewal_draft:
                         def _hold_non_renewal_draft():
                             invoice.sudo().write({"mollie_recovery_checked_at": now})
                             orders._mollie_put_on_hold(
@@ -2421,6 +2566,7 @@ class SaleOrder(models.Model):
                                 "mollie_charge_started_at": False,
                                 "mollie_charge_customer_id": False,
                                 "mollie_recovery_checked_at": False,
+                                "mollie_unresolved_alerted": False,
                             })
                             orders._mollie_clear_hold_fields(reset_refused_count=False)
 
@@ -2444,120 +2590,158 @@ class SaleOrder(models.Model):
                     self.env.invalidate_all()
 
         # ---------------------------------------------------------------------
-        # Pass 3: Left-behind automatic renewal drafts (mollie_renewal_draft=True, >10 min, no state/hold)
+        # Pass 3: Left-behind automatic renewal drafts (ONLY when switch is ON;
+        # excludes orders on hold in the SQL query itself BEFORE LIMIT — Bug 5)
         # ---------------------------------------------------------------------
-        left_behind_domain = company_domain + [
-            ("state", "=", "draft"),
-            ("mollie_renewal_draft", "=", True),
-            ("mollie_charge_state", "=", False),
-            ("mollie_payment_id", "=", False),
-            ("create_date", "<=", cutoff_10m),
-        ]
-        left_behind_drafts = AccountMove.search(
-            left_behind_domain,
-            order="mollie_recovery_checked_at asc nulls first, create_date asc, id asc",
-            limit=MOLLIE_RECOVERY_BATCH_LIMIT,
-        )
-        today_start = datetime.datetime.combine(today, datetime.time.min)
-        for invoice in left_behind_drafts:
-            try:
-                orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
-                if not orders or any(o.mollie_hold_reason for o in orders):
-                    continue
+        if switch_on:
+            self.env.flush_all()
+            self.env.cr.execute(
+                """
+                SELECT m.id
+                FROM account_move m
+                WHERE m.state = 'draft'
+                  AND m.mollie_renewal_draft = TRUE
+                  AND m.mollie_charge_state IS NULL
+                  AND m.mollie_payment_id IS NULL
+                  AND m.create_date <= %s
+                  AND m.company_id IN %s
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM account_move_line aml
+                      JOIN sale_order_line_invoice_rel rel ON rel.invoice_line_id = aml.id
+                      JOIN sale_order_line sol ON sol.id = rel.order_line_id
+                      JOIN sale_order so ON so.id = sol.order_id
+                      WHERE aml.move_id = m.id
+                        AND so.mollie_hold_reason IS NOT NULL
+                  )
+                ORDER BY m.mollie_recovery_checked_at ASC NULLS FIRST,
+                         m.create_date ASC,
+                         m.id ASC
+                LIMIT %s
+                """,
+                (cutoff_10m, company_tuple, MOLLIE_RECOVERY_BATCH_LIMIT),
+            )
+            left_behind_ids = [r[0] for r in self.env.cr.fetchall()]
+            left_behind_drafts = AccountMove.browse(left_behind_ids)
+            today_start = datetime.datetime.combine(today, datetime.time.min)
 
+            for invoice in left_behind_drafts:
                 try:
-                    move_row = orders._mollie_lock_orders_and_invoice(invoice)
+                    orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
+                    if not orders:
+                        self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+                        continue
+                    if any(o.mollie_hold_reason for o in orders):
+                        continue
+
+                    try:
+                        move_row = orders._mollie_lock_orders_and_invoice(invoice)
+                    except psycopg2.errors.LockNotAvailable:
+                        _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — row locked.", invoice.id)
+                        continue
+
+                    invoice.invalidate_recordset([
+                        "state", "mollie_charge_state", "mollie_charge_attempt", "mollie_payment_id", "mollie_renewal_draft",
+                    ])
+                    orders.invalidate_recordset(["mollie_hold_reason", "next_invoice_date", "mollie_last_charged_date"])
+
+                    if (
+                        not move_row
+                        or move_row[1] != "draft"
+                        or move_row[2]
+                        or move_row[4]
+                        or not invoice.mollie_renewal_draft
+                        or any(o.mollie_hold_reason for o in orders)
+                    ):
+                        continue
+
+                    db_attempt = move_row[3] or 0
+                    block_msg = None
+                    if db_attempt >= MOLLIE_MAX_CHARGE_ATTEMPTS:
+                        block_msg = f"Maximum {MOLLIE_MAX_CHARGE_ATTEMPTS} Mollie charge attempts reached for {self._mollie_format_move_label(invoice)}."
+                    elif invoice.create_date and invoice.create_date <= cutoff_3d:
+                        block_msg = f"Left-behind renewal draft {self._mollie_format_move_label(invoice)} is older than {MOLLIE_RECOVERY_MAX_DRAFT_AGE_DAYS} days; Finance review required."
+                    elif "next_invoice_date" in orders._fields and any(
+                        o.next_invoice_date and o.next_invoice_date > today for o in orders
+                    ):
+                        block_msg = "Subscription next_invoice_date is already in the future; period already renewed."
+                    else:
+                        for order in orders:
+                            other_posted_today = AccountMove.search([
+                                ("id", "!=", invoice.id),
+                                ("state", "=", "posted"),
+                                ("mollie_charge_state", "=", "accepted"),
+                                ("mollie_charge_started_at", ">=", today_start),
+                                ("invoice_line_ids.sale_line_ids.order_id", "=", order.id),
+                            ], limit=1)
+                            if other_posted_today:
+                                block_msg = (
+                                    f"Order {order.name} already has posted Mollie renewal invoice "
+                                    f"{self._mollie_format_move_label(other_posted_today)} charged today."
+                                )
+                                break
+
+                    if block_msg:
+                        def _hold_left_behind_blocked():
+                            invoice.sudo().write({"mollie_recovery_checked_at": now})
+                            orders._mollie_put_on_hold(invoice, "blocked", block_msg, retry_date=False)
+
+                        self._mollie_save_post_charge_result(
+                            _hold_left_behind_blocked, auto_commit=auto_commit,
+                        )
+                        continue
+
+                    # Requirement 4: left-behind draft charged NOW gets monta_renewal_run_started_utc = now!
+                    run_now = fields.Datetime.now()
+                    ctx = {
+                        "recurring_automatic": True,
+                        "monta_renewal_run": True,
+                        "monta_renewal_run_started_utc": run_now,
+                    }
+                    orders.with_context(**ctx)._process_auto_invoice(invoice.with_context(**ctx))
+                    self._mollie_commit_cursor(auto_commit)
                 except psycopg2.errors.LockNotAvailable:
-                    _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — row locked.", invoice.id)
-                    continue
-
-                invoice.invalidate_recordset([
-                    "state", "mollie_charge_state", "mollie_charge_attempt", "mollie_payment_id", "mollie_renewal_draft",
-                ])
-                orders.invalidate_recordset(["mollie_hold_reason", "next_invoice_date", "mollie_last_charged_date"])
-
-                if (
-                    not move_row
-                    or move_row[1] != "draft"
-                    or move_row[2]
-                    or move_row[4]
-                    or not invoice.mollie_renewal_draft
-                    or any(o.mollie_hold_reason for o in orders)
-                ):
-                    continue
-
-                db_attempt = move_row[3] or 0
-                block_msg = None
-                if db_attempt >= MOLLIE_MAX_CHARGE_ATTEMPTS:
-                    block_msg = f"Maximum {MOLLIE_MAX_CHARGE_ATTEMPTS} Mollie charge attempts reached for {self._mollie_format_move_label(invoice)}."
-                elif invoice.create_date and invoice.create_date <= cutoff_3d:
-                    block_msg = f"Left-behind renewal draft {self._mollie_format_move_label(invoice)} is older than {MOLLIE_RECOVERY_MAX_DRAFT_AGE_DAYS} days; Finance review required."
-                elif "next_invoice_date" in orders._fields and any(
-                    o.next_invoice_date and o.next_invoice_date > today for o in orders
-                ):
-                    block_msg = "Subscription next_invoice_date is already in the future; period already renewed."
-                else:
-                    # Check if any order already has another posted invoice of our flow charged today
-                    for order in orders:
-                        other_posted_today = AccountMove.search([
-                            ("id", "!=", invoice.id),
-                            ("state", "=", "posted"),
-                            ("mollie_charge_state", "=", "accepted"),
-                            ("mollie_charge_started_at", ">=", today_start),
-                            ("invoice_line_ids.sale_line_ids.order_id", "=", order.id),
-                        ], limit=1)
-                        if other_posted_today:
-                            block_msg = (
-                                f"Order {order.name} already has posted Mollie renewal invoice "
-                                f"{self._mollie_format_move_label(other_posted_today)} charged today."
-                            )
-                            break
-
-                if block_msg:
-                    def _hold_left_behind_blocked():
-                        invoice.sudo().write({"mollie_recovery_checked_at": now})
-                        orders._mollie_put_on_hold(invoice, "blocked", block_msg, retry_date=False)
-
-                    self._mollie_save_post_charge_result(
-                        _hold_left_behind_blocked, auto_commit=auto_commit,
-                    )
-                    continue
-
-                # Requirement 4: left-behind draft charged NOW gets monta_renewal_run_started_utc = now!
-                run_now = fields.Datetime.now()
-                ctx = {
-                    "recurring_automatic": True,
-                    "monta_renewal_run": True,
-                    "monta_renewal_run_started_utc": run_now,
-                }
-                orders.with_context(**ctx)._process_auto_invoice(invoice.with_context(**ctx))
-                self._mollie_commit_cursor(auto_commit)
-            except psycopg2.errors.LockNotAvailable:
-                _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — lock conflict during processing.", invoice.id)
-                if auto_commit:
-                    self.env.cr.rollback()
-                    self.env.invalidate_all()
-            except Exception as err:
-                _logger.exception("⚠️ Recovery Pass 3 unexpected error for invoice %s: %s", invoice.id, err)
-                if auto_commit:
-                    self.env.cr.rollback()
-                    self.env.invalidate_all()
+                    _logger.info("⏭️ Recovery Pass 3 skipped invoice %s — lock conflict during processing.", invoice.id)
+                    if auto_commit:
+                        self.env.cr.rollback()
+                        self.env.invalidate_all()
+                except Exception as err:
+                    _logger.exception("⚠️ Recovery Pass 3 unexpected error for invoice %s: %s", invoice.id, err)
+                    if auto_commit:
+                        self.env.cr.rollback()
+                        self.env.invalidate_all()
 
         # ---------------------------------------------------------------------
         # Pass 4: Posted new-flow invoice (within 48h, newest on order) with payment_exception still True
+        # Start from account.move (posted, accepted, started within 48h) so unrelated exceptions
+        # never consume batch slots (Bug 5).
         # ---------------------------------------------------------------------
         if "payment_exception" in self._fields and "next_invoice_date" in self._fields:
-            exc_domain = company_domain + [
-                ("payment_exception", "=", True),
-                ("mollie_hold_reason", "=", False),
-                ("next_invoice_date", ">", today),
-                ("plan_id", "!=", False),
-            ]
-            exc_orders = self.sudo().search(
-                exc_domain,
-                order="id asc",
-                limit=MOLLIE_RECOVERY_BATCH_LIMIT,
+            self.env.flush_all()
+            self.env.cr.execute(
+                """
+                SELECT DISTINCT so.id
+                FROM account_move m
+                JOIN account_move_line aml ON aml.move_id = m.id
+                JOIN sale_order_line_invoice_rel rel ON rel.invoice_line_id = aml.id
+                JOIN sale_order_line sol ON sol.id = rel.order_line_id
+                JOIN sale_order so ON so.id = sol.order_id
+                WHERE m.state = 'posted'
+                  AND m.mollie_charge_state = 'accepted'
+                  AND m.mollie_charge_started_at >= %s
+                  AND m.company_id IN %s
+                  AND so.payment_exception = TRUE
+                  AND so.mollie_hold_reason IS NULL
+                  AND so.next_invoice_date > %s
+                  AND so.plan_id IS NOT NULL
+                ORDER BY so.id ASC
+                LIMIT %s
+                """,
+                (cutoff_48h, company_tuple, today, MOLLIE_RECOVERY_BATCH_LIMIT),
             )
+            exc_order_ids = [r[0] for r in self.env.cr.fetchall()]
+            exc_orders = self.sudo().browse(exc_order_ids)
+
             for order in exc_orders:
                 try:
                     # Must have NO draft invoices left on the order
@@ -2601,6 +2785,227 @@ class SaleOrder(models.Model):
                     if auto_commit:
                         self.env.cr.rollback()
                         self.env.invalidate_all()
+
+        # ---------------------------------------------------------------------
+        # Pass 5 (Bug 3): Posted accepted invoice (10 min .. 60 days), not_paid/partial,
+        # no 'done' transaction yet, while order says 'paid' OR transaction is missing/draft.
+        # Normal pending SEPA invoices with a 'pending' transaction are excluded in SQL.
+        # ---------------------------------------------------------------------
+        self.env.flush_all()
+        self.env.cr.execute(
+            """
+            SELECT m.id
+            FROM account_move m
+            WHERE m.state = 'posted'
+              AND m.mollie_charge_state = 'accepted'
+              AND m.mollie_payment_id IS NOT NULL
+              AND m.payment_state IN ('not_paid', 'partial')
+              AND m.mollie_charge_started_at <= %s
+              AND m.mollie_charge_started_at >= %s
+              AND m.company_id IN %s
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM payment_transaction t
+                  JOIN payment_provider p ON p.id = t.provider_id
+                  WHERE t.provider_reference = m.mollie_payment_id
+                    AND p.code = 'mollie'
+                    AND t.state = 'done'
+              )
+              AND (
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM payment_transaction t
+                      JOIN payment_provider p ON p.id = t.provider_id
+                      WHERE t.provider_reference = m.mollie_payment_id
+                        AND p.code = 'mollie'
+                        AND t.state <> 'draft'
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM account_move_line aml
+                      JOIN sale_order_line_invoice_rel rel ON rel.invoice_line_id = aml.id
+                      JOIN sale_order_line sol ON sol.id = rel.order_line_id
+                      JOIN sale_order so ON so.id = sol.order_id
+                      WHERE aml.move_id = m.id
+                        AND so.mollie_last_payment_status = 'paid'
+                  )
+              )
+            ORDER BY m.mollie_recovery_checked_at ASC NULLS FIRST,
+                     m.mollie_charge_started_at ASC NULLS FIRST,
+                     m.id ASC
+            LIMIT %s
+            """,
+            (cutoff_10m, cutoff_60d, company_tuple, MOLLIE_RECOVERY_BATCH_LIMIT),
+        )
+        unbooked_ids = [r[0] for r in self.env.cr.fetchall()]
+        unbooked_invoices = AccountMove.browse(unbooked_ids)
+
+        for invoice in unbooked_invoices:
+            try:
+                orders = invoice.invoice_line_ids.mapped("sale_line_ids.order_id")
+                if not orders:
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+                    continue
+
+                payment_id = invoice.mollie_payment_id
+                primary_order = orders[:1]
+                company = invoice.company_id or primary_order.company_id
+                provider = primary_order._get_mollie_provider(company=company)
+                api_key, _reason = primary_order._mollie_get_safe_api_key(provider, for_charge=False)
+                if not payment_id or not api_key:
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+                    continue
+
+                headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                }
+                # GET payment WITHOUT lock, then fresh transaction
+                outcome, payment_data = primary_order._mollie_lookup_payment_for_recovery(
+                    api_key=api_key,
+                    payment_id=payment_id,
+                    charge_customer_id=None,
+                    charge_ref=None,
+                    started_at=invoice.mollie_charge_started_at or now,
+                )
+                self._mollie_start_fresh_transaction(auto_commit)
+
+                if outcome != "found":
+                    _logger.info(
+                        "⏳ Recovery Pass 5 waiting on posted invoice %s (payment %s): %s",
+                        invoice.id, payment_id, payment_data,
+                    )
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+                    continue
+
+                try:
+                    move_row = orders._mollie_lock_orders_and_invoice(invoice)
+                except psycopg2.errors.LockNotAvailable:
+                    _logger.info("⏭️ Recovery Pass 5 skipped invoice %s — row locked.", invoice.id)
+                    continue
+
+                invoice.invalidate_recordset(["state", "mollie_charge_state", "payment_state", "mollie_payment_id"])
+                if (
+                    not move_row
+                    or move_row[1] != "posted"
+                    or move_row[2] != "accepted"
+                    or invoice.payment_state not in ("not_paid", "partial")
+                ):
+                    continue
+
+                Tx = self.env["payment.transaction"].sudo()
+                tx = Tx.search([
+                    ("provider_reference", "=", payment_id),
+                    ("provider_id.code", "=", "mollie"),
+                ], limit=1)
+                if tx and tx.state == "done":
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+                    continue
+
+                status = (payment_data.get("status") or "").strip() if isinstance(payment_data.get("status"), str) else ""
+                mollie_method_code = payment_data.get("method") if isinstance(payment_data.get("method"), str) else None
+                amount_value = 0.0
+                raw_amount = payment_data.get("amount")
+                if isinstance(raw_amount, dict):
+                    try:
+                        amount_value = float(raw_amount.get("value") or 0.0)
+                    except (ValueError, TypeError):
+                        amount_value = 0.0
+                if amount_value <= 0.0:
+                    amount_value = invoice.amount_total
+
+                paid_at = False
+                if status == "paid" and payment_data.get("paidAt"):
+                    try:
+                        paid_at = date_parser.isoparse(payment_data["paidAt"]).replace(tzinfo=None)
+                    except Exception:
+                        paid_at = False
+
+                cb_type, cb_amount = primary_order._mollie_extract_chargeback_info(payment_data, headers=headers)
+                if cb_type == "full":
+                    def _handle_pass5_chargeback():
+                        invoice.sudo().write({"mollie_recovery_checked_at": now})
+                        primary_order._mollie_handle_payment_failure(
+                            payment_id,
+                            "charged_back",
+                            tx=tx or None,
+                            invoice=invoice,
+                            amount_value=amount_value,
+                            charged_back_amount=cb_amount,
+                        )
+                    self._mollie_save_post_charge_result(
+                        _handle_pass5_chargeback, auto_commit=auto_commit, payment_id=payment_id,
+                    )
+                elif status == "paid":
+                    def _handle_pass5_paid():
+                        ok = primary_order._process_mollie_payment_success(
+                            payment_id,
+                            amount_value,
+                            tx=tx or None,
+                            invoice=invoice,
+                            mollie_method_code=mollie_method_code,
+                            paid_at=paid_at,
+                        )
+                        if not ok:
+                            raise UserError(_("Failed to book paid Mollie payment %s for invoice %s.", payment_id, invoice.name))
+                        invoice.sudo().write({"mollie_recovery_checked_at": now})
+                        for order in orders:
+                            if (not order.last_payment_id) or (order.last_payment_id == payment_id):
+                                order.sudo().write({
+                                    "mollie_last_payment_status": "paid",
+                                    "mollie_last_payment_paid": True,
+                                    "mollie_last_payment_amount": amount_value,
+                                    "mollie_last_payment_paid_at": paid_at or order.mollie_last_payment_paid_at or now,
+                                    "mollie_last_payment_checked_at": now,
+                                    "mollie_last_payment_unpaid_since": False,
+                                })
+                        orders._mollie_close_open_activities(invoice=invoice)
+                    self._mollie_save_post_charge_result(
+                        _handle_pass5_paid, auto_commit=auto_commit, payment_id=payment_id,
+                    )
+                elif status in MOLLIE_PENDING_STATUSES:
+                    def _handle_pass5_pending():
+                        primary_order._process_mollie_payment_pending(
+                            payment_id,
+                            status,
+                            amount_value,
+                            tx=tx or None,
+                            invoice=invoice,
+                            mollie_method_code=mollie_method_code,
+                        )
+                        invoice.sudo().write({"mollie_recovery_checked_at": now})
+                        for order in orders:
+                            if (not order.last_payment_id) or (order.last_payment_id == payment_id):
+                                order.sudo().write({
+                                    "mollie_last_payment_status": status,
+                                    "mollie_last_payment_paid": False,
+                                    "mollie_last_payment_amount": amount_value,
+                                    "mollie_last_payment_checked_at": now,
+                                })
+                        orders._mollie_close_open_activities(invoice=invoice)
+                    self._mollie_save_post_charge_result(
+                        _handle_pass5_pending, auto_commit=auto_commit, payment_id=payment_id,
+                    )
+                elif status in ("failed", "canceled", "expired"):
+                    def _handle_pass5_failed():
+                        invoice.sudo().write({"mollie_recovery_checked_at": now})
+                        primary_order._mollie_handle_payment_failure(
+                            payment_id,
+                            status,
+                            tx=tx or None,
+                            invoice=invoice,
+                            amount_value=amount_value,
+                        )
+                    self._mollie_save_post_charge_result(
+                        _handle_pass5_failed, auto_commit=auto_commit, payment_id=payment_id,
+                    )
+                else:
+                    self._mollie_touch_recovery_checked_at(invoice, auto_commit=auto_commit)
+            except Exception as err:
+                _logger.exception("⚠️ Recovery Pass 5 unexpected error for invoice %s: %s", invoice.id, err)
+                if auto_commit:
+                    self.env.cr.rollback()
+                    self.env.invalidate_all()
 
         return True
 
@@ -2647,6 +3052,30 @@ class SaleOrder(models.Model):
         for order in orders:
             if order._is_subscription_charge_blocked():
                 _logger.info("⏭️ Skipped Mollie charge for %s because subscription is blocked.", order.name)
+                continue
+
+            # Bug 2c: When switched OFF during/after using the new flow, skip orders on hold
+            # or having a protected draft (started/accepted/unknown or mollie_renewal_draft=True).
+            if order.mollie_hold_reason:
+                _logger.warning(
+                    "⏭️ Legacy Mollie renewal loop skipping order %s — order is on Mollie hold (%s).",
+                    order.name, order.mollie_hold_reason,
+                )
+                continue
+
+            protected_draft = self.env["account.move"].sudo().search([
+                ("state", "=", "draft"),
+                ("invoice_line_ids.sale_line_ids.order_id", "=", order.id),
+                "|",
+                    ("mollie_charge_state", "in", ("started", "accepted", "unknown")),
+                    ("mollie_renewal_draft", "=", True),
+            ], limit=1)
+            if protected_draft:
+                _logger.warning(
+                    "⏭️ Legacy Mollie renewal loop skipping order %s — protected draft invoice %s "
+                    "(charge_state=%s, mollie_renewal_draft=%s).",
+                    order.name, protected_draft.id, protected_draft.mollie_charge_state, protected_draft.mollie_renewal_draft,
+                )
                 continue
 
             # Strict duplication check: skip if already charged for this renewal date unless previously failed
@@ -3644,31 +4073,29 @@ class SaleOrder(models.Model):
         """
         self.ensure_one()
 
-        # Step 3 Requirement 2: When 'New renewal flow' is ON, status refresh and webhook must NEVER
-        # write or post a draft invoice managed by the new flow (started / accepted / unknown).
-        # Recovery will finish it with the proper Monta context. Webhook returns HTTP 200.
-        if self._is_mollie_new_renewal_flow_enabled():
-            AccountMove = self.env["account.move"].sudo()
-            matched_moves = AccountMove.browse()
-            if payment_id:
-                matched_moves |= AccountMove.search([("mollie_payment_id", "=", payment_id)])
-            metadata = (data or {}).get("metadata") or {}
-            if isinstance(metadata, dict) and metadata.get("invoice_id") not in (None, "", False):
-                try:
-                    meta_inv = AccountMove.browse(int(metadata["invoice_id"]))
-                    if meta_inv.exists():
-                        matched_moves |= meta_inv
-                except (ValueError, TypeError):
-                    pass
-            protected_draft = matched_moves.filtered(
-                lambda m: m.state == "draft" and m.mollie_charge_state in ("started", "accepted", "unknown")
-            )[:1]
-            if protected_draft:
-                _logger.info(
-                    "⏭️ Skipping _mollie_sync_payment_data for payment %s — draft invoice %s has mollie_charge_state='%s' (handled by recovery).",
-                    payment_id, protected_draft.id, protected_draft.mollie_charge_state,
-                )
-                return True
+        # Step 3 Requirement 2 + Bug 2a: ALWAYS protect new-flow drafts (started / accepted / unknown)
+        # regardless of whether 'New renewal flow' is ON or OFF. Without such drafts, the old flow is untouched.
+        AccountMove = self.env["account.move"].sudo()
+        matched_moves = AccountMove.browse()
+        if payment_id:
+            matched_moves |= AccountMove.search([("mollie_payment_id", "=", payment_id)])
+        metadata = (data or {}).get("metadata") or {}
+        if isinstance(metadata, dict) and metadata.get("invoice_id") not in (None, "", False):
+            try:
+                meta_inv = AccountMove.browse(int(metadata["invoice_id"]))
+                if meta_inv.exists():
+                    matched_moves |= meta_inv
+            except (ValueError, TypeError):
+                pass
+        protected_draft = matched_moves.filtered(
+            lambda m: m.state == "draft" and m.mollie_charge_state in ("started", "accepted", "unknown")
+        )[:1]
+        if protected_draft:
+            _logger.info(
+                "⏭️ Skipping _mollie_sync_payment_data for payment %s — draft invoice %s has mollie_charge_state='%s' (handled by recovery).",
+                payment_id, protected_draft.id, protected_draft.mollie_charge_state,
+            )
+            return True
 
         now = fields.Datetime.now()
         old_status = self.mollie_last_payment_status
@@ -3944,18 +4371,19 @@ class SaleOrder(models.Model):
            - Paid Mollie renewal payment.transaction records (covers historical renewals too),
            - Legacy paid sale.order renewals without a payment.transaction.
         """
-        if self._is_mollie_new_renewal_flow_enabled():
-            try:
-                self._mollie_recover_renewals()
-            except Exception as rec_err:
-                _logger.exception(
-                    "⚠️ Mollie renewal recovery failed in 5-min status cron — continuing with status refresh: %s",
-                    rec_err,
-                )
-                auto_commit = not bool(config['test_enable'] or config['test_file'])
-                if auto_commit:
-                    self.env.cr.rollback()
-                    self.env.invalidate_all()
+        # Bug 2a: Always run recovery FIRST (Passes 1, 2, 4, 5 run even when switch is OFF;
+        # Pass 3 only runs when switch is ON). Isolated so an error never stops status refresh.
+        try:
+            self._mollie_recover_renewals()
+        except Exception as rec_err:
+            _logger.exception(
+                "⚠️ Mollie renewal recovery failed in 5-min status cron — continuing with status refresh: %s",
+                rec_err,
+            )
+            auto_commit = not bool(config['test_enable'] or config['test_file'])
+            if auto_commit:
+                self.env.cr.rollback()
+                self.env.invalidate_all()
 
         now = fields.Datetime.now()
         processed_payment_ids = set()
