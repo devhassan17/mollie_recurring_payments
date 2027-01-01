@@ -86,6 +86,28 @@
 
                             <div class="col-12 col-lg-6">
                                 <div class="o_setting_box">
+                                    <div class="o_setting_left_pane">
+                                        <field name="mollie_new_renewal_flow"/>
+                                    </div>
+                                    <div class="o_setting_right_pane">
+                                        <label for="mollie_new_renewal_flow" class="o_form_label"/>
+                                        <div class="text-muted">
+                                            Charge the exact draft invoice amount before posting so
+                                            refused or mismatched renewals stay on hold instead of
+                                            posting and shipping.
+                                        </div>
+                                        <div class="content-group mt8">
+                                            <div class="row">
+                                                <label for="mollie_retry_days" string="Retry Days" class="col-lg-4 o_light_label"/>
+                                                <field name="mollie_retry_days" class="col-lg-8"/>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="col-12 col-lg-6">
+                                <div class="o_setting_box">
                                     <div class="o_setting_left_pane"/>
                                     <div class="o_setting_right_pane">
                                         <label for="mollie_finance_user_id" class="o_form_label"/>

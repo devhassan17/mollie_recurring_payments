@@ -8,6 +8,8 @@
                 <page string="Mollie">
                     <group>
                         <group string="Mandate">
+                            <field name="mollie_can_edit_exempt" invisible="1"/>
+                            <field name="mollie_exempt" readonly="not mollie_can_edit_exempt"/>
                             <field name="mollie_customer_id" readonly="1"/>
                             <field name="mollie_mandate_id" readonly="1"/>
                             <field name="mollie_mandate_status" readonly="1"/>

@@ -12,6 +12,39 @@ class AccountMove(models.Model):
         readonly=True,
         help="Mollie payment ID (tr_...) initiated for this specific renewal invoice.",
     )
+    mollie_charge_ref = fields.Char(
+        string="Mollie Charge Reference",
+        index=True,
+        copy=False,
+        readonly=True,
+        help="Unique charge attempt reference (<invoice_id>-<attempt>) for this renewal invoice.",
+    )
+    mollie_charge_attempt = fields.Integer(
+        string="Mollie Charge Attempt",
+        default=0,
+        copy=False,
+        readonly=True,
+        help="Number of Mollie renewal charge attempts started for this invoice.",
+    )
+    mollie_charge_started_at = fields.Datetime(
+        string="Mollie Charge Started At",
+        copy=False,
+        readonly=True,
+        help="Timestamp when the latest Mollie charge attempt started.",
+    )
+    mollie_charge_state = fields.Selection(
+        [
+            ("started", "Started"),
+            ("accepted", "Accepted"),
+            ("refused", "Refused"),
+            ("unknown", "Unknown"),
+        ],
+        string="Mollie Charge State",
+        index=True,
+        copy=False,
+        readonly=True,
+        help="Charge workflow state for the invoice-first Mollie renewal flow.",
+    )
 
     mollie_last_payment_status = fields.Char(
         string="Mollie Last Payment Status",

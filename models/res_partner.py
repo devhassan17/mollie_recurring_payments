@@ -106,11 +106,28 @@ class ResPartner(models.Model):
         return last_resp
 
     @staticmethod
+    def _mollie_mandate_is_usable_for_recurring(mandate):
+        """
+        Return True when a valid Mollie mandate can be used for recurring off-session
+        charges: either 'scopes' is missing/empty (e.g. SEPA) or 'customer-not-present'
+        is included in 'scopes'.
+        """
+        scopes = mandate.get("scopes")
+        if not scopes:
+            return True
+        if isinstance(scopes, str):
+            scopes = [scopes]
+        return "customer-not-present" in scopes
+
+    @staticmethod
     def _mollie_parse_mandate_vals(mandates):
         """
         Parse the list of mandates returned by GET /v2/customers/{id}/mandates into
         res.partner write values.
-        - Prefers the newest 'valid' mandate (by createdAt desc).
+        - Prefers the newest usable 'valid' mandate (by createdAt desc), where usable means
+          'scopes' is missing/empty (e.g. SEPA) or includes 'customer-not-present'.
+        - If 'valid' mandates exist but none is usable for recurring charges, clears
+          mollie_mandate_id and sets mollie_mandate_status = 'no_recurring_scope'.
         - If no 'valid' mandate exists, clears mollie_mandate_id so charges cannot use a stale
           mandate, while still recording the latest mandate's status/details if present.
         """
@@ -119,8 +136,21 @@ class ResPartner(models.Model):
         mandates.sort(key=lambda m: m.get("createdAt") or "", reverse=True)
 
         valid = [m for m in mandates if m.get("status") == "valid"]
+        usable_valid = [m for m in valid if ResPartner._mollie_mandate_is_usable_for_recurring(m)]
         pending = [m for m in mandates if m.get("status") == "pending"]
-        chosen = valid[0] if valid else (pending[0] if pending else (mandates[0] if mandates else None))
+
+        if usable_valid:
+            chosen = usable_valid[0]
+            mandate_id = chosen.get("id") or False
+            mandate_status = "valid"
+        elif valid:
+            chosen = valid[0]
+            mandate_id = False
+            mandate_status = "no_recurring_scope"
+        else:
+            chosen = pending[0] if pending else (mandates[0] if mandates else None)
+            mandate_id = False
+            mandate_status = (chosen.get("status") or False) if chosen else False
 
         if not chosen:
             return {
@@ -138,7 +168,6 @@ class ResPartner(models.Model):
 
         details = chosen.get("details") or {}
         method = chosen.get("method") or False
-        status = chosen.get("status") or False
 
         holder = details.get("consumerName") or details.get("cardHolder") or False
         account = details.get("consumerAccount") or False
@@ -157,12 +186,9 @@ class ResPartner(models.Model):
             except Exception:
                 sig_date = False
 
-        # Only store mollie_mandate_id when status == 'valid' so invalid/revoked mandates are never charged
-        mandate_id = chosen.get("id") if status == "valid" else False
-
         return {
             "mollie_mandate_id": mandate_id,
-            "mollie_mandate_status": status if valid or pending or status else False,
+            "mollie_mandate_status": mandate_status,
             "mollie_mandate_method": method,
             "mollie_mandate_holder": holder,
             "mollie_mandate_account": account,
@@ -172,6 +198,57 @@ class ResPartner(models.Model):
             "mollie_mandate_signature_date": sig_date,
             "mollie_mandate_synced_at": now,
         }
+
+    def _mollie_notify_no_recurring_scope(self):
+        """
+        Schedule one Finance activity on each running subscription (subscription_state = '3_progress')
+        for this partner in the Mollie company when their mandate loses recurring scope.
+        Never sends customer email and never raises out of mandate sync.
+        """
+        self.ensure_one()
+        try:
+            with self.env.cr.savepoint():
+                SaleOrder = self.env["sale.order"].sudo()
+                so_domain = [
+                    ("partner_id", "=", self.id),
+                    ("plan_id", "!=", False),
+                    ("state", "in", ["sale", "done"]),
+                ]
+                if "subscription_state" in SaleOrder._fields:
+                    so_domain.append(("subscription_state", "=", "3_progress"))
+
+                mollie_company_id = SaleOrder._get_mollie_recurring_company_id()
+                if mollie_company_id:
+                    so_domain.append(("company_id", "=", mollie_company_id))
+                else:
+                    active_company_ids = self.env["payment.provider"].sudo().search([
+                        ("code", "=", "mollie"),
+                        ("state", "!=", "disabled"),
+                    ]).mapped("company_id").ids
+                    if not active_company_ids:
+                        return
+                    so_domain.append(("company_id", "in", active_company_ids))
+
+                orders = SaleOrder.search(so_domain)
+                for order in orders:
+                    summary = f"Mollie Mandate Without Recurring Scope: {order.name}"
+                    note = (
+                        f"<p>Partner <b>{self.name}</b> no longer has a Mollie mandate with "
+                        f"<code>customer-not-present</code> scope for subscription <b>{order.name}</b> "
+                        f"(mandate status is now <b>no_recurring_scope</b>).</p>"
+                        f"<p>Automatic Mollie recurring charges will not run for this subscription. "
+                        f"Please review the mandate or mark the subscription as exempt if paid another way.</p>"
+                    )
+                    order.with_company(order.company_id)._mollie_schedule_finance_activity(
+                        order,
+                        summary=summary,
+                        note=note,
+                    )
+        except Exception as err:
+            _logger.warning(
+                "⚠️ Failed to create Finance activity for no_recurring_scope on partner %s: %s",
+                self.name, err,
+            )
 
     # -------------------------------------------------------------------------
     # Manual & Scheduled Mandate Sync
@@ -217,6 +294,9 @@ class ResPartner(models.Model):
 
             mandates = (resp.json().get("_embedded") or {}).get("mandates") or []
             _logger.debug("Fetched %d mandate(s) for partner %s", len(mandates), partner.name)
+            had_usable_mandate = bool(
+                partner.mollie_mandate_id and partner.mollie_mandate_status == "valid"
+            )
             vals = self._mollie_parse_mandate_vals(mandates)
             partner.sudo().write(vals)
 
@@ -230,6 +310,8 @@ class ResPartner(models.Model):
                     "⚠️ No valid Mollie mandate found for partner %s (latest status=%s) — cleared stale mandate ID.",
                     partner.name, vals.get("mollie_mandate_status"),
                 )
+                if had_usable_mandate and vals.get("mollie_mandate_status") == "no_recurring_scope":
+                    partner._mollie_notify_no_recurring_scope()
 
             self.env['res.partner'].flush_model()
 

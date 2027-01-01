@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 from odoo import Command, _, api, fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
 from odoo.tools.float_utils import float_compare
 import requests
 import logging
@@ -14,6 +14,16 @@ MOLLIE_TERMINAL_FAILURE_STATUSES = ("failed", "canceled", "expired", "charged_ba
 MOLLIE_PENDING_STATUSES = ("open", "pending", "authorized")
 MOLLIE_CHARGEBACK_WINDOW_DAYS = 60
 MOLLIE_PAID_RECHECK_HOURS = 24
+MOLLIE_DEFAULT_RETRY_DAYS = 3
+MOLLIE_HOLD_REASONS = [
+    ("amount", "Amount mismatch"),
+    ("credit", "Credit note or non-positive total"),
+    ("no_mandate", "No usable mandate"),
+    ("refused", "Payment refused"),
+    ("unknown", "Unknown payment result"),
+    ("settings", "Mollie settings / API key"),
+    ("blocked", "Subscription blocked"),
+]
 
 # Map Mollie API payment method codes to Odoo payment.method codes (in preference order)
 MOLLIE_METHOD_CODE_MAP = {
@@ -122,6 +132,77 @@ class SaleOrder(models.Model):
         copy=False,
     )
 
+    mollie_exempt = fields.Boolean(
+        string="Pays another way than Mollie",
+        default=False,
+        copy=False,
+        tracking=True,
+        help="When enabled, automatic Mollie recurring charges are skipped for this subscription.",
+    )
+    mollie_can_edit_exempt = fields.Boolean(
+        compute="_compute_mollie_can_edit_exempt",
+    )
+    mollie_hold_reason = fields.Selection(
+        MOLLIE_HOLD_REASONS,
+        string="Mollie Hold Reason",
+        readonly=True,
+        copy=False,
+        index=True,
+    )
+    mollie_hold_note = fields.Text(
+        string="Mollie Hold Note",
+        readonly=True,
+        copy=False,
+    )
+    mollie_hold_since = fields.Datetime(
+        string="Mollie Hold Since",
+        readonly=True,
+        copy=False,
+    )
+    mollie_retry_date = fields.Date(
+        string="Mollie Retry Date",
+        readonly=True,
+        copy=False,
+        index=True,
+    )
+    mollie_refused_count = fields.Integer(
+        string="Mollie Refused Count",
+        default=0,
+        readonly=True,
+        copy=False,
+    )
+
+    def _mollie_user_can_change_exempt(self):
+        return bool(
+            self.env.su
+            or self.env.user.has_group("account.group_account_manager")
+            or self.env.user.has_group("sales_team.group_sale_manager")
+        )
+
+    def _compute_mollie_can_edit_exempt(self):
+        can_edit = self._mollie_user_can_change_exempt()
+        for order in self:
+            order.mollie_can_edit_exempt = can_edit
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        if not self._mollie_user_can_change_exempt():
+            for vals in vals_list:
+                if bool(vals.get("mollie_exempt")):
+                    raise AccessError(_(
+                        "Only Accounting or Sales Managers can change 'Pays another way than Mollie'."
+                    ))
+        return super().create(vals_list)
+
+    def write(self, vals):
+        if "mollie_exempt" in vals and not self._mollie_user_can_change_exempt():
+            new_val = bool(vals["mollie_exempt"])
+            if any(bool(order.mollie_exempt) != new_val for order in self):
+                raise AccessError(_(
+                    "Only Accounting or Sales Managers can change 'Pays another way than Mollie'."
+                ))
+        return super().write(vals)
+
     # -------------------------------------------------------------------------
     # Configuration & Provider Helpers
     # -------------------------------------------------------------------------
@@ -204,6 +285,24 @@ class SaleOrder(models.Model):
             'mollie_recurring_payments.auto_pause_on_failure', 'False'
         )
         return str(param).strip().lower() in ('1', 'true', 'yes')
+
+    def _is_mollie_new_renewal_flow_enabled(self):
+        """Return True when the 'New renewal flow (invoice first, then charge)' switch is enabled."""
+        param = self.env['ir.config_parameter'].sudo().get_param(
+            'mollie_recurring_payments.new_renewal_flow', 'False'
+        )
+        return str(param).strip().lower() in ('1', 'true', 'yes')
+
+    def _get_mollie_retry_days(self):
+        """Return configured retry days after a refused charge (empty, 0, negative, or invalid => 3)."""
+        param = self.env['ir.config_parameter'].sudo().get_param(
+            'mollie_recurring_payments.retry_days'
+        )
+        try:
+            days = int(param)
+        except (ValueError, TypeError):
+            return MOLLIE_DEFAULT_RETRY_DAYS
+        return days if days > 0 else MOLLIE_DEFAULT_RETRY_DAYS
 
     def _is_mollie_test_key_required(self, provider=None):
         """

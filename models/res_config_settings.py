@@ -41,6 +41,50 @@ class ResConfigSettings(models.TransientModel):
         ),
     )
 
+    mollie_new_renewal_flow = fields.Boolean(
+        string="New renewal flow (invoice first, then charge)",
+        config_parameter='mollie_recurring_payments.new_renewal_flow',
+        default=False,
+        help=(
+            "When enabled, Mollie recurring charges run inside automatic invoice processing "
+            "using the draft invoice amount before posting. Leave disabled to keep the legacy "
+            "pre-invoice renewal flow."
+        ),
+    )
+
+    mollie_retry_days = fields.Integer(
+        string="Retry days after refused charge",
+        default=3,
+        help=(
+            "Number of days to wait before automatically retrying a refused Mollie renewal charge. "
+            "Empty, 0, negative, or invalid values default to 3."
+        ),
+    )
+
+    @staticmethod
+    def _mollie_sanitize_retry_days(value, default=3):
+        try:
+            days = int(value)
+        except (ValueError, TypeError):
+            return default
+        return days if days > 0 else default
+
+    @api.model
+    def get_values(self):
+        res = super().get_values()
+        raw_days = self.env['ir.config_parameter'].sudo().get_param(
+            'mollie_recurring_payments.retry_days'
+        )
+        res['mollie_retry_days'] = self._mollie_sanitize_retry_days(raw_days)
+        return res
+
+    def set_values(self):
+        super().set_values()
+        days = self._mollie_sanitize_retry_days(self.mollie_retry_days)
+        self.env['ir.config_parameter'].sudo().set_param(
+            'mollie_recurring_payments.retry_days', str(days)
+        )
+
     mollie_finance_user_id = fields.Many2one(
         'res.users',
         string="Finance Activity Assignee",
