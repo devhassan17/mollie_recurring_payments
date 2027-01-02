@@ -1,6 +1,6 @@
 {
     'name': 'Mollie Subscription Renewals Dashboard & Recurring Payments',
-    'version': '18.0.7.6.0',
+    'version': '18.0.8.0.0',
     'category': 'Payment',
     'author': 'Managemyweb.co',
     'website': 'https://managemyweb.co',
@@ -38,7 +38,6 @@ Key Features:
         'data/payment_method_data.xml',
         'data/cron_data.xml',
     ],
-    'post_init_hook': 'post_init_hook',
     'installable': True,
     'application': True,
     'license': 'LGPL-3',

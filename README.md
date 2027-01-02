@@ -12,6 +12,7 @@ This module intercepts Odoo's native subscription schedules, charges customers u
 
 ## 🌟 Key Features
 
+* **🧾 Invoice-First Renewal Flow (`18.0.8.0.0`, behind feature switch)**: Creates the draft renewal invoice first, validates amount/mandate/settings, charges Mollie for the exact invoice total, and posts the invoice only when Mollie accepts. Includes 5-minute crash/unknown recovery, hold management (**Renewals on Hold** & **No Usable Mandate**), automatic retries, and manager actions. See [FINANCE_MANUAL.md](FINANCE_MANUAL.md) and [RELEASE_NOTES_8.0.0.md](RELEASE_NOTES_8.0.0.md).
 * **🔄 Automatic Subscription Interception**: Connects directly with Odoo's native invoice cron job to process payments automatically for subscriptions that are due.
 * **💳 Seamless Mandate Management**: Storing and validating Mollie customer (`cst_XXXX`) and direct debit mandate (`mdt_XXXX`) IDs directly on customer contact profiles.
 * **🛡️ Strict Idempotency Controls**: Generates unique idempotency keys (`mollie-charge-{order_id}-{date}`) for all API transactions to prevent duplicate charges.
