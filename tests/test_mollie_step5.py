@@ -144,7 +144,7 @@ class TestMollieStep5(TransactionCase):
         })
 
         ICP = self.env['ir.config_parameter'].sudo()
-        ICP.set_param('mollie_recurring_payments.mollie_new_renewal_flow', 'True')
+        ICP.set_param('mollie_recurring_payments.new_renewal_flow', 'True')
         ICP.set_param('mollie_recurring_payments.mollie_recurring_company_id', str(self.company.id))
         ICP.set_param('mollie_recurring_payments.auto_pause_on_failure', 'False')
 
