@@ -3385,7 +3385,6 @@ class SaleOrder(models.Model):
             unsent_domain = company_domain + [
                 ("state", "=", "posted"),
                 ("mollie_charge_state", "=", "accepted"),
-                ("mollie_charge_finished", "=", False),
                 ("is_move_sent", "=", False),
                 ("mollie_charge_started_at", "<=", cutoff_10m),
                 ("mollie_charge_started_at", ">=", cutoff_48h),
@@ -3705,10 +3704,14 @@ class SaleOrder(models.Model):
                 all_orders = order | drafts.invoice_line_ids.mapped("sale_line_ids.order_id")
                 handled_order_ids.update(all_orders.ids)
 
-                # Point 2: If any non-renewal draft (manual invoice / credit note) exists on these orders,
-                # Odoo would skip the order anyway. Keep the hold and move retry_date to tomorrow silently.
+                # Point 2 + 1.4: If any non-renewal draft (manual invoice / credit note) OR a reset
+                # finished renewal draft exists on these orders, Odoo would skip the order anyway.
+                # Keep the hold and move retry_date to tomorrow silently.
                 other_drafts = all_orders.invoice_ids.filtered(
-                    lambda m: m.state == "draft" and not (m.mollie_renewal_draft and m.move_type == "out_invoice")
+                    lambda m: (
+                        m.state == "draft"
+                        and not (m.mollie_renewal_draft and m.move_type == "out_invoice" and not m.mollie_charge_finished)
+                    )
                 )
                 if other_drafts:
                     def _bump_manual_draft_retry():
@@ -3938,9 +3941,12 @@ class SaleOrder(models.Model):
 
         all_orders = self_sudo | drafts.invoice_line_ids.mapped("sale_line_ids.order_id")
 
-        # Fix 2: Block if any manual (non-renewal) draft exists on these orders
+        # Fix 2 + 1.4: Block if any manual (non-renewal) draft or reset finished renewal draft exists
         other_drafts = all_orders.invoice_ids.filtered(
-            lambda m: m.state == "draft" and not (m.mollie_renewal_draft and m.move_type == "out_invoice")
+            lambda m: (
+                m.state == "draft"
+                and not (m.mollie_renewal_draft and m.move_type == "out_invoice" and not m.mollie_charge_finished)
+            )
         )
         if other_drafts:
             raise UserError(_("There is another draft invoice on this order. Post or delete it first"))
@@ -3969,10 +3975,37 @@ class SaleOrder(models.Model):
                 monta_renewal_run_started_utc=fields.Datetime.now(),
             )._create_recurring_invoice()
         except Exception as charge_err:
+            is_lock_or_serial = isinstance(
+                charge_err,
+                (
+                    psycopg2.errors.LockNotAvailable,
+                    psycopg2.errors.SerializationFailure,
+                    psycopg2.errors.DeadlockDetected,
+                ),
+            )
             _logger.exception("⚠️ Charge again by %s failed after release for %s: %s", actor_name, self_sudo.name, charge_err)
             if auto_commit:
                 self.env.cr.rollback()
                 self.env.invalidate_all()
+            if is_lock_or_serial:
+                all_orders.invalidate_recordset(["invoice_ids"])
+                in_flight = all_orders.invoice_ids.filtered(
+                    lambda m: (
+                        (m.state == "draft" and not m.mollie_charge_finished and m.mollie_charge_state in ("started", "accepted", "unknown"))
+                        or (m.id not in existing_inv_ids and m.state == "posted")
+                    )
+                )
+                if in_flight:
+                    return {
+                        "type": "ir.actions.client",
+                        "tag": "display_notification",
+                        "params": {
+                            "title": _("Mollie Charge Again"),
+                            "message": _("Another process is already working on this order"),
+                            "type": "warning",
+                            "sticky": False,
+                        },
+                    }
             err_note = f"Charge again by {actor_name} failed: {charge_err}"
 
             def _hold_after_charge_again_error():
@@ -5389,11 +5422,7 @@ class SaleOrder(models.Model):
             except (ValueError, TypeError):
                 pass
         protected_draft = matched_moves.filtered(
-            lambda m: (
-                not m.mollie_charge_finished
-                and m.state == "draft"
-                and m.mollie_charge_state in ("started", "accepted", "unknown")
-            )
+            lambda m: m.state == "draft" and m.mollie_charge_state in ("started", "accepted", "unknown")
         )[:1]
         if protected_draft:
             _logger.info(

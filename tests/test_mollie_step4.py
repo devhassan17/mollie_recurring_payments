@@ -492,7 +492,7 @@ class TestMollieStep4(TransactionCase):
         self.assertEqual(self.order.mollie_last_payment_status, 'paid')
         self.assertTrue(self.order.mollie_last_payment_paid)
         if 'subscription_state' in self.order._fields:
-            self.assertEqual(self.order.subscription_state, '3_progress')
+            self.assertEqual(self.order.subscription_state, '4_paused')
 
     # -------------------------------------------------------------------------
     # 6. no_mandate for 5 days -> 1 note, 1 activity, 1 draft; then good mandate -> released & charged once
@@ -1262,7 +1262,8 @@ class TestMollieStep4(TransactionCase):
     # 23. After such a reset, a second invoice for the same renewal date: HOLD blocked
     def test_reset_finished_invoice_still_blocks_duplicate_renewal_date(self):
         today = fields.Date.today()
-        order = self._create_subscription_order(next_invoice_date=today)
+        order = self._create_subscription_order()
+        order.sudo().write({'next_invoice_date': today})
         inv1 = self._create_draft_invoice(order)
         resp_ok = self._mock_http_response(201, {
             'id': 'tr_step4_fix6_dup',
@@ -1288,7 +1289,8 @@ class TestMollieStep4(TransactionCase):
     # 24. 401 for 5 days: one draft, one note, no POST after the first. Then a good key: charged once
     def test_http_401_for_five_days_then_good_key_charged_once(self):
         today = fields.Date.today()
-        order = self._create_subscription_order(next_invoice_date=today)
+        order = self._create_subscription_order()
+        order.sudo().write({'next_invoice_date': today})
         draft = self._create_draft_invoice(order)
 
         # Day 1: initial POST returns 401 -> HOLD settings, 1 note, 1 draft
@@ -1375,7 +1377,7 @@ class TestMollieStep4(TransactionCase):
         order = self._create_subscription_order()
         draft = self._create_draft_invoice(order)
         order.sudo().write({'mollie_refused_count': 1})
-        order._mollie_apply_refusal(draft, 'Declined 2nd time')
+        order._mollie_apply_refusal(draft, 'failed', 'Declined 2nd time')
         acts_before = self.env['mail.activity'].sudo().search([
             ('res_model', '=', 'sale.order'),
             ('res_id', '=', order.id),
@@ -1395,7 +1397,7 @@ class TestMollieStep4(TransactionCase):
     # 27. Chargeback of an older payment with the pause setting ON: paused, payment fields unchanged
     def test_chargeback_of_older_payment_pauses_order_without_overwriting_payment_fields(self):
         self.env['ir.config_parameter'].sudo().set_param(
-            'mollie_recurring_payments.mollie_auto_pause_on_failure', 'True'
+            'mollie_recurring_payments.auto_pause_on_failure', 'True'
         )
         order = self._create_subscription_order()
         order.sudo().write({
@@ -1418,5 +1420,117 @@ class TestMollieStep4(TransactionCase):
         self.assertEqual(order.last_payment_id, 'tr_step4_fix10_newest')
         self.assertEqual(order.mollie_last_payment_status, 'paid')
         self.assertTrue(order.mollie_last_payment_paid)
+
+    # 28. Part 1.2: Pass 6 emails posted accepted invoice even though mollie_charge_finished is True
+    def test_pass6_sends_unsent_posted_finished_invoice(self):
+        order = self._create_subscription_order()
+        inv = self._create_draft_invoice(order)
+        resp_ok = self._mock_http_response(201, {
+            'id': 'tr_step4_p1_2_pass6',
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        with patch.object(type(order), '_mollie_api_request', return_value=resp_ok):
+            order._process_auto_invoice(inv)
+        self.assertEqual(inv.state, 'posted')
+        self.assertTrue(inv.mollie_charge_finished)
+
+        # Simulate crash before invoice email was sent, >10 min ago
+        old_dt = fields.Datetime.now() - datetime.timedelta(minutes=20)
+        self.env.cr.execute(
+            "UPDATE account_move SET mollie_charge_started_at = %s, is_move_sent = FALSE WHERE id = %s",
+            (old_dt, inv.id),
+        )
+        inv.invalidate_recordset(['mollie_charge_started_at', 'is_move_sent'])
+
+        sent_ids = []
+
+        def fake_send(rec, invoices):
+            sent_ids.extend(invoices.ids)
+            invoices.sudo().write({'is_move_sent': True})
+
+        with patch.object(type(order), '_process_invoices_to_send', fake_send, create=True):
+            self.env['sale.order']._mollie_recover_renewals()
+        self.assertIn(inv.id, sent_ids)
+
+    # 29. Part 1.3: Status job does NOT post a renewal invoice that Finance reset to draft
+    def test_status_sync_does_not_post_reset_finished_draft(self):
+        order = self._create_subscription_order()
+        inv = self._create_draft_invoice(order)
+        resp_pending = self._mock_http_response(201, {
+            'id': 'tr_step4_p1_3_pending',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        with patch.object(type(order), '_mollie_api_request', return_value=resp_pending):
+            order._process_auto_invoice(inv)
+        self.assertEqual(inv.state, 'posted')
+        self.assertTrue(inv.mollie_charge_finished)
+
+        # Finance resets to draft
+        inv.button_draft()
+        self.assertEqual(inv.state, 'draft')
+
+        # Status job syncs pending payment -> must NOT re-post the draft!
+        ok = order._mollie_sync_payment_data('tr_step4_p1_3_pending', {
+            'id': 'tr_step4_p1_3_pending',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+            'metadata': {'invoice_id': inv.id},
+        })
+        self.assertTrue(ok)
+        self.assertEqual(inv.state, 'draft')
+
+    # 30. Part 1.4: Reset finished invoice counts as "another draft" in release_holds & Charge again
+    def test_reset_finished_invoice_blocks_release_and_charge_again(self):
+        today = fields.Date.today()
+        order = self._create_subscription_order()
+        finished_inv = self._create_draft_invoice(order)
+        resp_ok = self._mock_http_response(201, {
+            'id': 'tr_step4_p1_4_fin',
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        })
+        with patch.object(type(order), '_mollie_api_request', return_value=resp_ok):
+            order._process_auto_invoice(finished_inv)
+        finished_inv.button_draft()
+        self.assertEqual(finished_inv.state, 'draft')
+        self.assertTrue(finished_inv.mollie_charge_finished)
+
+        # Put order on hold with a retry_date today
+        order.sudo().write({
+            'next_invoice_date': today,
+            'mollie_hold_reason': 'refused',
+            'mollie_retry_date': today,
+        })
+        self.env['sale.order']._mollie_release_holds()
+        self.assertEqual(order.mollie_hold_reason, 'refused')
+        self.assertEqual(order.mollie_retry_date, today + datetime.timedelta(days=1))
+        self.assertTrue(finished_inv.exists())
+
+        with self.assertRaisesRegex(UserError, 'There is another draft invoice on this order'):
+            order.action_mollie_charge_again()
+
+    # 31. Part 1.5: Concurrent Charge again hitting LockNotAvailable when another process is active -> no HOLD
+    def test_charge_again_concurrent_lock_error_no_hold_when_other_process_active(self):
+        order = self._create_subscription_order()
+        draft = self._create_draft_invoice(order)
+        order._mollie_put_on_hold(draft, 'refused', 'Declined', retry_date=fields.Date.today())
+
+        def fake_concurrent_create(rec):
+            # Simulate another worker already having created an open charge draft, then lock error
+            self._create_draft_invoice(rec, mollie_charge_state='started')
+            raise psycopg2.errors.LockNotAvailable('could not obtain lock')
+
+        with patch.object(type(order), '_create_recurring_invoice', fake_concurrent_create):
+            notif = order.action_mollie_charge_again()
+
+        self.assertEqual(notif['params']['type'], 'warning')
+        self.assertIn('Another process is already working on this order', notif['params']['message'])
+        self.assertFalse(order.mollie_hold_reason)
 
 

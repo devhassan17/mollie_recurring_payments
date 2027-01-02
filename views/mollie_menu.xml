@@ -20,7 +20,7 @@
     <menuitem id="mollie_no_usable_mandate_menu"
               name="No Usable Mandate"
               parent="mollie_root_menu"
-              action="action_mollie_no_usable_mandate"
+              action="action_mollie_open_no_usable_mandate"
               sequence="30"
               groups="account.group_account_invoice,sales_team.group_sale_salesman"/>
 
