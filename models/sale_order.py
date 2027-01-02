@@ -4481,7 +4481,7 @@ class SaleOrder(models.Model):
         invoice is created on the same date as an existing Mollie charge (Issue 11).
         """
         self.ensure_one()
-        inv_names = ", ".join(new_invoices.mapped("name"))
+        inv_names = ", ".join(self._mollie_format_move_label(m) for m in new_invoices)
         date_str = str(renewal_date or fields.Date.today())
         msg = (
             f"⚠️ Mollie renewal charge skipped (same-day duplicate guard) for {inv_names}.\n"
@@ -5388,7 +5388,7 @@ class SaleOrder(models.Model):
         # failure status was already recorded (including legacy payments which stay unreversed).
         should_notify = bool(reversed_descriptions or old_status != status or auto_paused)
         if should_notify:
-            inv_list = ", ".join(affected_invoices.mapped("name")) if affected_invoices else "N/A"
+            inv_list = ", ".join(self._mollie_format_move_label(m) for m in affected_invoices) if affected_invoices else "N/A"
             lines = [f"🔴 Mollie payment {payment_id} status is '{status}'."]
             if reversed_descriptions:
                 lines.append(f"Odoo payment(s) updated: {', '.join(reversed_descriptions)}.")

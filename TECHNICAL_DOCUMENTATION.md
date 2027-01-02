@@ -1,3 +1,5 @@
+Written for version 18.0.7. For the new renewal flow see RELEASE_NOTES_8.0.0.md and FINANCE_MANUAL.md
+
 # Technical Documentation: Mollie Subscription Renewals & Recurring Payments
 
 This document provides a comprehensive technical blueprint of the `mollie_recurring_payments` Odoo 18 module. It is intended for Odoo developers, system architects, and technical administrators.

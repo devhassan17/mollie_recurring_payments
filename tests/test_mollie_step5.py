@@ -260,9 +260,10 @@ class TestMollieStep5(TransactionCase):
             'metadata': {'order_id': order.id},
         }
 
+        from odoo.http import Response
         fake_req = MagicMock()
         fake_req.env = self.env
-        fake_req.make_response.side_effect = lambda body, status=200: (status, body)
+        fake_req.make_response.side_effect = lambda body, status=200: Response(body, status=status)
 
         controller = MollieRecurringController()
         with patch('odoo.addons.mollie_recurring_payments.controllers.main.request', fake_req), \
@@ -271,7 +272,7 @@ class TestMollieStep5(TransactionCase):
              patch.object(type(order), '_mollie_sync_payment_data', side_effect=psycopg2.errors.LockNotAvailable('locked')):
             resp = controller.handle_subscription_webhook(id='tr_step5_lock_500')
 
-        self.assertEqual(resp[0], 500)
+        self.assertEqual(resp.status_code, 500)
         mock_rb.assert_called_once()
         self.assertEqual(len(order.message_ids), notes_before)
         acts_after = self.env['mail.activity'].sudo().search_count([
@@ -391,3 +392,139 @@ class TestMollieStep5(TransactionCase):
         old_inv.invalidate_recordset(['payment_state'])
         self.assertEqual(old_inv.payment_state, 'not_paid')
         self.assertEqual(order.mollie_last_payment_status, 'charged_back')
+
+    # -------------------------------------------------------------------------
+    # Case 3: One-time product in order -> Mollie charged for recurring invoice only
+    # -------------------------------------------------------------------------
+    def test_one_time_product_in_order_charges_recurring_invoice_only(self):
+        one_time_product = self.env['product.product'].create({
+            'name': 'Step5 One-Time Coffee Grinder',
+            'type': 'consu',
+            'recurring_invoice': False,
+            'list_price': 100.0,
+            'taxes_id': [(5, 0, 0)],
+            'property_account_income_id': self.income_account.id,
+        })
+        order = self.env['sale.order'].create({
+            'partner_id': self.partner.id,
+            'company_id': self.company.id,
+            'pricelist_id': self.pricelist.id,
+            'plan_id': self.plan.id,
+            'order_line': [
+                (0, 0, {
+                    'product_id': self.product.id,
+                    'product_uom_qty': 1.0,
+                    'price_unit': 40.0,
+                    'tax_id': [(5, 0, 0)],
+                }),
+                (0, 0, {
+                    'product_id': one_time_product.id,
+                    'product_uom_qty': 1.0,
+                    'price_unit': 100.0,
+                    'tax_id': [(5, 0, 0)],
+                }),
+            ],
+        })
+        order.sudo().write({
+            'state': 'sale',
+            'subscription_state': '3_progress',
+            'next_invoice_date': fields.Date.today(),
+        })
+        # Renewal draft contains only the recurring 40.00 line (not the 100.00 one-time product)
+        rec_line = order.order_line.filtered(lambda l: l.product_id.recurring_invoice)
+        draft = self.env['account.move'].create({
+            'move_type': 'out_invoice',
+            'partner_id': self.partner.id,
+            'company_id': self.company.id,
+            'invoice_date': fields.Date.today(),
+            'mollie_renewal_draft': True,
+            'invoice_line_ids': [(0, 0, {
+                'product_id': self.product.id,
+                'name': 'Recurring renewal',
+                'quantity': 1.0,
+                'price_unit': 40.0,
+                'tax_ids': [(5, 0, 0)],
+                'account_id': self.income_account.id,
+                'sale_line_ids': [(6, 0, rec_line.ids)],
+            })],
+        })
+        posted_payloads = []
+        mock_resp = MagicMock()
+        mock_resp.status_code = 201
+        mock_resp.content = b'{"id":"tr_step5_onetime"}'
+        mock_resp.json.return_value = {
+            'id': 'tr_step5_onetime',
+            'status': 'paid',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        }
+
+        def fake_api(rec, method, url, **kwargs):
+            if method == 'POST':
+                posted_payloads.append(kwargs.get('json'))
+            return mock_resp
+
+        with patch.object(type(order), '_mollie_api_request', fake_api):
+            order._process_auto_invoice(draft)
+
+        self.assertEqual(len(posted_payloads), 1)
+        self.assertEqual(posted_payloads[0]['amount']['value'], '40.00')
+        self.assertEqual(draft.state, 'posted')
+
+    # -------------------------------------------------------------------------
+    # Case 19: Renewal date in the past -> charged and invoiced once
+    # -------------------------------------------------------------------------
+    def test_past_renewal_date_charged_and_invoiced_once(self):
+        import datetime
+
+        order = self._create_subscription_order()
+        past_date = fields.Date.today() - datetime.timedelta(days=5)
+        order.sudo().write({'next_invoice_date': past_date})
+        draft = self._create_invoice(order, post=False, mollie_renewal_draft=True)
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 201
+        mock_resp.content = b'{"id":"tr_step5_past"}'
+        mock_resp.json.return_value = {
+            'id': 'tr_step5_past',
+            'status': 'pending',
+            'method': 'directdebit',
+            'amount': {'currency': self.currency.name or 'EUR', 'value': '40.00'},
+        }
+        with patch.object(type(order), '_mollie_api_request', return_value=mock_resp) as mock_api:
+            order._process_auto_invoice(draft)
+
+        self.assertEqual(mock_api.call_count, 1)
+        self.assertEqual(draft.state, 'posted')
+        self.assertEqual(draft.mollie_renewal_date, past_date)
+        self.assertEqual(order.last_payment_id, 'tr_step5_past')
+
+    # -------------------------------------------------------------------------
+    # Verify every test name listed in RELEASE_NOTES_8.0.0.md 26-case table exists
+    # -------------------------------------------------------------------------
+    def test_release_notes_26_case_table_references_real_tests(self):
+        import os
+        import re
+
+        module_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        rn_path = os.path.join(module_root, 'RELEASE_NOTES_8.0.0.md')
+        self.assertTrue(os.path.exists(rn_path), 'RELEASE_NOTES_8.0.0.md must exist')
+        with open(rn_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        refs = re.findall(r'`(test_mollie_[a-z0-9_]+\.py)::(test_[a-z0-9_]+)`', content)
+        self.assertGreaterEqual(len(refs), 25, 'Expected test references in 26-case table')
+
+        file_cache = {}
+        missing = []
+        for filename, method_name in refs:
+            if filename not in file_cache:
+                test_path = os.path.join(module_root, 'tests', filename)
+                self.assertTrue(os.path.exists(test_path), f'Test file missing: {filename}')
+                with open(test_path, 'r', encoding='utf-8') as tf:
+                    file_cache[filename] = tf.read()
+            if f'def {method_name}(' not in file_cache[filename]:
+                missing.append(f'{filename}::{method_name}')
+
+        self.assertFalse(missing, f'Missing tests referenced in RELEASE_NOTES_8.0.0.md: {missing}')
+

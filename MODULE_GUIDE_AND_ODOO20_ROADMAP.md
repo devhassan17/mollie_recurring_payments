@@ -1,3 +1,5 @@
+Written for version 18.0.7. For the new renewal flow see RELEASE_NOTES_8.0.0.md and FINANCE_MANUAL.md
+
 # Mollie Subscription Renewals & Recurring Payments
 ## Comprehensive Business Feature Guide & Odoo 20 Migration Roadmap
 

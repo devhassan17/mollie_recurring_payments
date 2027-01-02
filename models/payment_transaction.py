@@ -431,7 +431,9 @@ class PaymentTransaction(models.Model):
                     or self.sale_order_ids.sorted('id', reverse=True)[:1]
                     or self.partner_id
                 )
-                inv_names = ", ".join(self.invoice_ids.mapped('name')) or "N/A"
+                inv_names = ", ".join(
+                    (m.name if (m.name and m.name != "/") else f"Draft #{m.id}") for m in self.invoice_ids
+                ) or "N/A"
                 so_names = ", ".join(self.sale_order_ids.mapped('name')) or "N/A"
                 summary = f"Mollie Webshop Payment Alert ({problem_label}): {payment_id}"
                 note = (

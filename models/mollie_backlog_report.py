@@ -498,7 +498,13 @@ class MollieBacklogReport(models.Model):
         reconciled_invs = self._get_reconciled_invoices_for_payment(payment)
         if not reconciled_invs and 'payment_transaction_id' in payment._fields and payment.payment_transaction_id:
             reconciled_invs = payment.payment_transaction_id.invoice_ids
-        invoice_names = ", ".join(reconciled_invs.sorted('id').mapped('name')) if reconciled_invs else ""
+        invoice_names = (
+            ", ".join(
+                (m.name if (m.name and m.name != "/") else f"Draft #{m.id}") for m in reconciled_invs.sorted('id')
+            )
+            if reconciled_invs
+            else ""
+        )
 
         base_vals = {
             'payment_id': payment.id,
