@@ -4574,8 +4574,12 @@ class SaleOrder(models.Model):
             ).sorted("id", reverse=True)[:1]
             return by_ref
 
+        # Step 5 (2.3): Legacy fallback 'newest unpaid invoice' must NEVER pick a new-flow
+        # renewal draft or an invoice already tagged with a different mollie_payment_id.
         candidates = self.invoice_ids.filtered(
             lambda inv: inv.state in ("draft", "posted")
+            and not inv.mollie_renewal_draft
+            and (not inv.mollie_payment_id or inv.mollie_payment_id == payment_id)
             and (allow_paid or inv.payment_state not in ("in_payment", "paid", "reversed"))
         ).sorted("id", reverse=True)[:1]
         return candidates
@@ -4811,6 +4815,12 @@ class SaleOrder(models.Model):
         if invoice is None:
             invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=False, metadata=metadata)
         if invoice and invoice.state == "draft":
+            if invoice.mollie_renewal_draft:
+                _logger.info(
+                    "⏭️ Skipping _process_mollie_payment_pending for payment %s — draft invoice %s is a new-flow renewal draft.",
+                    payment_id, invoice.id,
+                )
+                return tx
             invoice.sudo().action_post()
 
         tx = tx or self._mollie_find_or_create_transaction(
@@ -4904,11 +4914,55 @@ class SaleOrder(models.Model):
             return True
 
         if invoice.state == "draft":
+            if invoice.mollie_renewal_draft:
+                _logger.info(
+                    "⏭️ Skipping _process_mollie_payment_success for payment %s — draft invoice %s is a new-flow renewal draft.",
+                    payment_id, invoice.id,
+                )
+                return True
             invoice.sudo().action_post()
 
         if invoice.payment_state in ("in_payment", "paid"):
             if not invoice.mollie_payment_id:
                 invoice.sudo().write({"mollie_payment_id": payment_id})
+            return True
+
+        # Step 5 (2.4): Lock the transaction row (or invoice row if no tx yet) and re-check
+        # for an existing payment before booking so two concurrent webhooks create at most ONE account.payment.
+        self.env.flush_all()
+        if tx:
+            self.env.cr.execute(
+                "SELECT id FROM payment_transaction WHERE id = %s FOR NO KEY UPDATE NOWAIT",
+                (tx.id,),
+            )
+            tx.invalidate_recordset(["state", "payment_id", "is_post_processed"])
+        else:
+            self.env.cr.execute(
+                "SELECT id FROM account_move WHERE id = %s FOR NO KEY UPDATE NOWAIT",
+                (invoice.id,),
+            )
+            invoice.invalidate_recordset(["state", "payment_state", "amount_residual"])
+
+        if tx and tx.payment_id and not tx.payment_id.mollie_reversal_move_id:
+            pay = tx.payment_id
+            if pay.state not in ("cancel", "canceled") and (
+                not pay.move_id or (pay.move_id.exists() and pay.move_id.state == "posted")
+            ):
+                tx.sudo().write({
+                    "mollie_paid_at": paid_at or tx.mollie_paid_at or now,
+                    "mollie_last_checked_at": now,
+                })
+                _logger.info("⏭️ Mollie payment %s already posted after lock via tx %s (%s).", payment_id, tx.reference, pay.name)
+                return True
+
+        recheck_payment = self.env["account.payment"].sudo().search([
+            ("mollie_payment_id", "=", payment_id),
+            ("mollie_reversal_move_id", "=", False),
+        ], limit=1)
+        if recheck_payment and recheck_payment.state not in ("cancel", "canceled") and (
+            not recheck_payment.move_id or (recheck_payment.move_id.exists() and recheck_payment.move_id.state == "posted")
+        ):
+            _logger.info("⏭️ Mollie payment %s already posted after lock (%s).", payment_id, recheck_payment.name)
             return True
 
         tx = self._mollie_find_or_create_transaction(
@@ -5202,21 +5256,35 @@ class SaleOrder(models.Model):
         if tx and tx.payment_id:
             payments |= tx.payment_id.sudo()
 
+        # Step 5 (2.1): NEVER post a draft invoice on a failed payment.
+        # If the draft has an open new-flow charge state, leave it to recovery.
+        inv_for_check = invoice or self._mollie_find_renewal_invoice(
+            payment_id, tx=tx, allow_paid=True, metadata=metadata
+        )
+        if (
+            inv_for_check
+            and inv_for_check.state == "draft"
+            and inv_for_check.mollie_charge_state in ("started", "accepted", "unknown")
+        ):
+            _logger.info(
+                "⏭️ Skipping _mollie_handle_payment_failure for payment %s — draft invoice %s has open charge state '%s' (recovery decides).",
+                payment_id, inv_for_check.id, inv_for_check.mollie_charge_state,
+            )
+            return True
+
         # Ensure a cancelled payment.transaction audit record exists even if the payment went
         # directly to expired/failed/canceled without passing through pending first (Issue 9).
         # Skip for legacy payments (when an account.payment already exists without a renewal tx).
+        # NEVER post a draft invoice here.
         if not tx and not payments and payment_id:
             try:
-                inv_for_tx = invoice or self._mollie_find_renewal_invoice(
-                    payment_id, allow_paid=False, metadata=metadata
-                )
-                if inv_for_tx and inv_for_tx.state == "draft":
-                    inv_for_tx.sudo().action_post()
-                tx = self._mollie_find_or_create_transaction(
-                    payment_id,
-                    amount_value or self.mollie_last_payment_amount or self.amount_total,
-                    invoice=inv_for_tx,
-                )
+                inv_for_tx = inv_for_check if (inv_for_check and inv_for_check.state == "posted") else self.env["account.move"]
+                if inv_for_tx:
+                    tx = self._mollie_find_or_create_transaction(
+                        payment_id,
+                        amount_value or self.mollie_last_payment_amount or self.amount_total,
+                        invoice=inv_for_tx,
+                    )
             except Exception as tx_err:
                 _logger.warning(
                     "⚠️ Could not create audit payment.transaction for failed/expired Mollie payment %s: %s",
@@ -5288,27 +5356,32 @@ class SaleOrder(models.Model):
 
         # Step 3 & Step 4 (2.4): Only update sale.order payment fields / auto-pause when this
         # payment_id IS the order's latest payment (never let an older payment overwrite newer fields!).
-        is_latest = (not self.last_payment_id) or (self.last_payment_id == payment_id)
+        # Step 5 (2.5): Propagate payment fields & auto-pause to ALL orders linked to affected_invoices
+        all_orders = self | affected_invoices.invoice_line_ids.mapped("sale_line_ids.order_id")
         auto_paused = False
-        if is_latest:
-            order_vals = {
-                "mollie_last_payment_status": status,
-                "mollie_last_payment_paid": False,
-                "mollie_last_payment_checked_at": now,
-            }
-            if not self.mollie_last_payment_unpaid_since:
-                order_vals["mollie_last_payment_unpaid_since"] = now
-            if status == "charged_back":
-                order_vals["mollie_charged_back_amount"] = charged_back_amount or amount_value or self.mollie_last_payment_amount
-                order_vals["mollie_partial_chargeback"] = False
-            self.sudo().write(order_vals)
+        for target_order in all_orders:
+            is_latest = (not target_order.last_payment_id) or (target_order.last_payment_id == payment_id)
+            if is_latest:
+                order_vals = {
+                    "mollie_last_payment_status": status,
+                    "mollie_last_payment_paid": False,
+                    "mollie_last_payment_checked_at": now,
+                }
+                if not target_order.mollie_last_payment_unpaid_since:
+                    order_vals["mollie_last_payment_unpaid_since"] = now
+                if status == "charged_back":
+                    order_vals["mollie_charged_back_amount"] = (
+                        charged_back_amount or amount_value or target_order.mollie_last_payment_amount
+                    )
+                    order_vals["mollie_partial_chargeback"] = False
+                target_order.sudo().write(order_vals)
 
-        # Fix 10: Auto-pause also applies to failures/chargebacks of older payments (not deleted drafts,
-        # which are already filtered out in _mollie_sync_payment_data), while leaving payment fields untouched.
-        if self._is_mollie_auto_pause_enabled():
-            if "subscription_state" in self._fields and self.subscription_state != "4_paused":
-                self.sudo().write({"subscription_state": "4_paused"})
-                auto_paused = True
+            # Fix 10: Auto-pause also applies to failures/chargebacks of older payments (not deleted drafts,
+            # which are already filtered out in _mollie_sync_payment_data), while leaving payment fields untouched.
+            if target_order._is_mollie_auto_pause_enabled():
+                if "subscription_state" in target_order._fields and target_order.subscription_state != "4_paused":
+                    target_order.sudo().write({"subscription_state": "4_paused"})
+                    auto_paused = True
 
         # Step 5: Chatter logging + Finance mail.activity for legacy payments.
         # Avoid re-posting duplicate chatter notes when a webhook is replayed after the same
@@ -5485,12 +5558,15 @@ class SaleOrder(models.Model):
                 or float_compare(charged_back_amount, prev_cb_amount, precision_rounding=precision) != 0
             )
 
-            if (not self.last_payment_id) or (self.last_payment_id == payment_id):
-                self.sudo().write({
-                    "mollie_partial_chargeback": True,
-                    "mollie_charged_back_amount": charged_back_amount,
-                    "mollie_last_payment_checked_at": now,
-                })
+            inv = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True, metadata=metadata)
+            all_orders = self | (inv.invoice_line_ids.mapped("sale_line_ids.order_id") if inv else self.env["sale.order"])
+            for target_order in all_orders:
+                if (not target_order.last_payment_id) or (target_order.last_payment_id == payment_id):
+                    target_order.sudo().write({
+                        "mollie_partial_chargeback": True,
+                        "mollie_charged_back_amount": charged_back_amount,
+                        "mollie_last_payment_checked_at": now,
+                    })
             if tx:
                 tx.sudo().write({
                     "mollie_chargeback_status": "partial",
@@ -5510,7 +5586,6 @@ class SaleOrder(models.Model):
                     f"Invoice was NOT automatically reopened — Finance review required."
                 )
                 self.message_post(body=msg)
-                inv = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True, metadata=metadata)
                 if inv:
                     inv.message_post(body=msg)
                 activity_target = inv or self
@@ -5540,19 +5615,21 @@ class SaleOrder(models.Model):
                     "Failed to post Mollie payment %s for order %s.", payment_id, self.name
                 ))
 
-            is_latest = (not self.last_payment_id) or (self.last_payment_id == payment_id)
-            if is_latest:
-                self.sudo().write({
-                    "mollie_last_payment_status": "paid",
-                    "mollie_last_payment_paid": True,
-                    "mollie_last_payment_amount": amount_value,
-                    "mollie_last_payment_paid_at": paid_at or self.mollie_last_payment_paid_at or now,
-                    "mollie_last_payment_checked_at": now,
-                    "mollie_last_payment_unpaid_since": False,
-                })
+            invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True, metadata=metadata)
+            all_orders = self | (invoice.invoice_line_ids.mapped("sale_line_ids.order_id") if invoice else self.env["sale.order"])
+            for target_order in all_orders:
+                is_latest = (not target_order.last_payment_id) or (target_order.last_payment_id == payment_id)
+                if is_latest:
+                    target_order.sudo().write({
+                        "mollie_last_payment_status": "paid",
+                        "mollie_last_payment_paid": True,
+                        "mollie_last_payment_amount": amount_value,
+                        "mollie_last_payment_paid_at": paid_at or target_order.mollie_last_payment_paid_at or now,
+                        "mollie_last_payment_checked_at": now,
+                        "mollie_last_payment_unpaid_since": False,
+                    })
 
-            if is_latest and old_status in MOLLIE_PENDING_STATUSES:
-                invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True, metadata=metadata)
+            if ((not self.last_payment_id) or (self.last_payment_id == payment_id)) and old_status in MOLLIE_PENDING_STATUSES:
                 inv_name = invoice.name if invoice else "Invoice"
                 self.message_post(
                     body=f"✅ Mollie payment {payment_id} has cleared. {inv_name} is now paid."
@@ -5579,21 +5656,27 @@ class SaleOrder(models.Model):
                 mollie_method_code=mollie_method_code,
                 metadata=metadata,
             )
-            if (not self.last_payment_id) or (self.last_payment_id == payment_id):
-                self.sudo().write({
-                    "mollie_last_payment_status": status,
-                    "mollie_last_payment_paid": False,
-                    "mollie_last_payment_amount": amount_value,
-                    "mollie_last_payment_checked_at": now,
-                })
+            invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True, metadata=metadata)
+            all_orders = self | (invoice.invoice_line_ids.mapped("sale_line_ids.order_id") if invoice else self.env["sale.order"])
+            for target_order in all_orders:
+                if (not target_order.last_payment_id) or (target_order.last_payment_id == payment_id):
+                    target_order.sudo().write({
+                        "mollie_last_payment_status": status,
+                        "mollie_last_payment_paid": False,
+                        "mollie_last_payment_amount": amount_value,
+                        "mollie_last_payment_checked_at": now,
+                    })
             return True
 
         # 5. Any other unknown status — record timestamp only
-        if (not self.last_payment_id) or (self.last_payment_id == payment_id):
-            self.sudo().write({
-                "mollie_last_payment_status": status,
-                "mollie_last_payment_checked_at": now,
-            })
+        invoice = self._mollie_find_renewal_invoice(payment_id, tx=tx, allow_paid=True, metadata=metadata)
+        all_orders = self | (invoice.invoice_line_ids.mapped("sale_line_ids.order_id") if invoice else self.env["sale.order"])
+        for target_order in all_orders:
+            if (not target_order.last_payment_id) or (target_order.last_payment_id == payment_id):
+                target_order.sudo().write({
+                    "mollie_last_payment_status": status,
+                    "mollie_last_payment_checked_at": now,
+                })
         if tx:
             tx.sudo().write({"mollie_last_checked_at": now})
         return True

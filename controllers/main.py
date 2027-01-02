@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
+import logging
+
+import psycopg2
+import requests
+
 from odoo import SUPERUSER_ID, http
 from odoo.http import request
-import requests
-import logging
 
 _logger = logging.getLogger(__name__)
 
@@ -149,6 +152,18 @@ class MollieRecurringController(http.Controller):
         try:
             with request.env.cr.savepoint():
                 order._mollie_sync_payment_data(payment_id, payment_data, tx=tx, headers=headers)
+        except (
+            psycopg2.errors.LockNotAvailable,
+            psycopg2.errors.SerializationFailure,
+            psycopg2.errors.DeadlockDetected,
+        ) as lock_err:
+            _logger.warning(
+                "⏳ Subscription webhook hit DB lock/serialization for order %s / payment %s "
+                "(rolling back and returning 500 so Mollie retries): %s",
+                order.name, payment_id, lock_err,
+            )
+            request.env.cr.rollback()
+            return request.make_response("Concurrent update in progress, please retry", status=500)
         except Exception as err:
             _logger.exception(
                 "❌ Subscription webhook sync failed for order %s / payment %s (returning 500 so Mollie retries): %s",
